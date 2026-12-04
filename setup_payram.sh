@@ -933,7 +933,7 @@ configure_database() {
   print_color "green" "� Security: Private keys are NOT stored in database"
   print_color "gray" "  • Cold wallet keys: Never on server"
   print_color "gray" "  • Deposit keys: Not stored, smart sweep used"
-  print_color "gray" "  • Hot wallet keys: Encrypted separately with AES-256"
+  print_color "gray" "  • Hot wallet keys: Encrypted separately with AES-256 (key in the keys folder)"
   echo
   
   print_color "blue" "1) External PostgreSQL Database (Recommended for Production)"
@@ -1039,22 +1039,23 @@ configure_internal_database() {
   
   print_color "yellow" "🔐 Hot Wallet Key Storage:"
   print_color "gray" "  • Hot wallet private keys stored in database (encrypted)"
-  print_color "gray" "  • Encryption: AES-256 with key stored separately"
-  print_color "gray" "  • Database backup + AES key backup both required"
+  print_color "gray" "  • Encryption: AES-256 with the key stored separately, in the keys folder"
+  print_color "gray" "    ($PAYRAM_CORE_DIR/keys, keep it backed up)"
+  print_color "gray" "  • Database backup + keys folder backup both required"
   echo
   
   print_color "yellow" "⚠️  Important for Production:"
   print_color "red" "  • Regular backups are YOUR responsibility"
   print_color "red" "  • Container removal = complete data loss"
-  print_color "red" "  • Backup BOTH database AND AES encryption key"
+  print_color "red" "  • Backup BOTH the database AND the keys folder (install key)"
   print_color "red" "  • Consider external database for critical operations"
   echo
   
   print_color "blue" "💾 Complete Backup Strategy:"
   print_color "gray" "  # 1. Database backup"
   print_color "gray" "  docker exec payram pg_dump -U payram payram > backup.sql"
-  print_color "gray" "  # 2. AES key backup (CRITICAL)"
-  print_color "gray" "  tar -czf payram-keys-backup.tar.gz ~/.payraminfo/aes"
+  print_color "gray" "  # 2. Keys folder backup (CRITICAL: holds the install key)"
+  print_color "gray" "  sudo tar -czf payram-keys-backup.tar.gz -C $PAYRAM_CORE_DIR keys"
   print_color "gray" "  # 3. Configuration backup"
   print_color "gray" "  cp ~/.payraminfo/config.env config-backup.env"
   echo
@@ -1569,7 +1570,140 @@ test_postgres_connection() {
   fi
 }
 
-# AES key generation for hot wallet encryption
+# --- INSTALL KEY (v3.13) ---
+# The install key (called AES_KEY before v3.13) decrypts the hot wallet keys
+# and every other sealed value in the database. From v3.13 it lives in
+#   <data dir>/keys/install.key          ($PAYRAM_CORE_DIR/keys/install.key)
+# The data dir is bind-mounted at /root/payram, so the container reads
+# /root/payram/keys/install.key and keeps the key itself: no `-e AES_KEY` is
+# passed for a new install, and the key is no longer in `docker inspect` or
+# in a file named after it. The keys folder is part of the data directory
+# and MUST be backed up together with the database.
+#
+# After the container has stored the key it writes the empty marker file
+# keys/.install-key-in-file. Until then an existing install (key saved in
+# config.env or in ~/.payraminfo/aes/<key>) hands the key to the container
+# through its environment once, so startup can store it.
+INSTALL_KEY_FILE_NAME="install.key"
+INSTALL_KEY_MARKER_NAME=".install-key-in-file"
+# True when the key was found in config.env or in the pre-v3.13
+# ~/.payraminfo/aes/ file, i.e. this is an install that predates the key file.
+INSTALL_KEY_FROM_SAVED_STATE=false
+
+# True once the container has stored the install key itself.
+install_key_persisted_by_core() {
+  [[ -f "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_MARKER_NAME" ]]
+}
+
+# Echo the first line of FILE with all whitespace removed. Nothing when the
+# file is missing or unreadable.
+read_key_file() {
+  local line=""
+  if [[ -f "$1" && -r "$1" ]]; then
+    IFS= read -r line < "$1" || true
+  fi
+  printf '%s' "${line//[[:space:]]/}"
+}
+
+# Set AES_KEY from the key sources, in order: keys/install.key (the container
+# reads this file, so it wins), then AES_KEY saved in config.env (already
+# loaded), then the single pre-v3.13 file ~/.payraminfo/aes/<key>. Sets
+# INSTALL_KEY_FROM_SAVED_STATE. Prints nothing and never prints the key.
+resolve_install_key() {
+  local saved="${AES_KEY:-}" from_file="" f line count=0 only=""
+  from_file="$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")"
+
+  if [[ -z "$saved" && -d "$PAYRAM_INFO_DIR/aes" ]]; then
+    for f in "$PAYRAM_INFO_DIR"/aes/*; do
+      [[ -f "$f" ]] || continue
+      count=$((count + 1))
+      only="$f"
+    done
+    # Several files and no way to tell which one PayRam uses: guess nothing.
+    if [[ "$count" -eq 1 ]]; then
+      line=""
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+          AES_KEY=*) saved="${line#AES_KEY=}"; break ;;
+        esac
+        line=""
+      done < "$only"
+      saved="${saved//[[:space:]\"\']/}"
+    fi
+  fi
+
+  INSTALL_KEY_FROM_SAVED_STATE=false
+  [[ -n "$saved" ]] && INSTALL_KEY_FROM_SAVED_STATE=true
+  if [[ -n "$from_file" ]]; then
+    if [[ -n "$saved" && "$saved" != "$from_file" ]]; then
+      log "WARN" "The saved install key differs from $PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME; using the key file, which is the one PayRam reads"
+    fi
+    AES_KEY="$from_file"
+  else
+    AES_KEY="$saved"
+  fi
+  return 0
+}
+
+# Write AES_KEY to keys/install.key (mode 0400, keys folder 0750) when the file
+# does not exist yet. An existing file is never replaced: it is the key
+# PayRam reads. The key goes through printf and a temporary file in the same
+# folder, never through a command line. Old ~/.payraminfo/aes/<key> files are
+# left where they are; no new ones are created.
+persist_install_key() {
+  local dir="$PAYRAM_CORE_DIR/keys" file tmp
+  file="$dir/$INSTALL_KEY_FILE_NAME"
+  if [[ -z "${AES_KEY:-}" ]]; then
+    log "ERROR" "No install key to save"
+    return 1
+  fi
+  [[ -s "$file" ]] && return 0
+  if ! (
+    umask 077
+    mkdir -p "$dir" || exit 1
+    chmod 0750 "$dir" || exit 1
+    tmp="$(mktemp "$dir/.install.key.XXXXXX")" || exit 1
+    if ! printf '%s' "$AES_KEY" > "$tmp" || ! chmod 0400 "$tmp" || ! mv -f "$tmp" "$file"; then
+      rm -f "$tmp"
+      exit 1
+    fi
+  ); then
+    log "ERROR" "Could not write the install key to $file"
+    return 1
+  fi
+  log "INFO" "Install key saved to $file (mode 0400)"
+  return 0
+}
+
+# True when the container must be handed AES_KEY through its environment:
+# an image older than v3.13 (it reads only the environment), or an install
+# that predates the key file, until the v3.13 container has stored the key.
+install_key_env_needed() {
+  [[ -n "${AES_KEY:-}" ]] || return 1
+  image_tag_predates_key_file "${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" && return 0
+  [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && ! install_key_persisted_by_core
+}
+
+# True for a numeric tag older than 3.13.0 (3.12.0, v3.9.1, 3.12.0-arm64).
+# Tags like "latest" are taken to be current.
+image_tag_predates_key_file() {
+  local tag="${1#v}"
+  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\. ]]; then
+    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+    (( major < 3 || (major == 3 && minor < 13) )) && return 0
+  fi
+  return 1
+}
+
+# After a successful start: once the container has stored the key, save the
+# configuration again so config.env stops carrying it.
+finish_install_key_handoff() {
+  if [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && install_key_persisted_by_core; then
+    save_configuration
+  fi
+}
+
+# Install key generation for hot wallet encryption
 generate_aes_key() {
   echo
   print_color "bold" "🔐 Hot Wallet Encryption Setup"
@@ -1594,49 +1728,42 @@ generate_aes_key() {
   
   read -e -p "Press [Enter] to generate AES-256 encryption key for hot wallet..."
   
-  print_color "cyan" "🔮 Summoning cryptographic magic..."
-  print_color "yellow" "⚡ Generating quantum-secure randomness..."
+  print_color "cyan" "🔮 Generating your encryption key..."
+  print_color "yellow" "⚡ Using OpenSSL's cryptographic random number generator..."
   print_color "blue" "🔐 Forging your AES-256 encryption key..."
   
   log "INFO" "Generating secure AES-256 encryption key for hot wallet protection..."
   AES_KEY=$(openssl rand -hex 32)
-  
-  # Save key for legacy compatibility
-  local aes_dir="$PAYRAM_INFO_DIR/aes"
-  mkdir -p "$aes_dir"
-  local key_file="$aes_dir/$AES_KEY"
-  echo "AES_KEY=$AES_KEY" > "$key_file"
-  chmod 600 "$key_file"
-  
-  # Change ownership to original user
-  if [[ "$ORIGINAL_USER" != "root" ]]; then
-    chown -R "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" "$PAYRAM_INFO_DIR"
-  fi
+  INSTALL_KEY_FROM_SAVED_STATE=false
+
+  # The container reads the key from keys/install.key in the data directory.
+  persist_install_key || return 1
   
   print_color "green" "✅ Hot wallet encryption key generated successfully!"
-  print_color "blue" "   📁 Key location: $PAYRAM_INFO_DIR/aes/ (permissions: 600)"
+  print_color "blue" "   📁 Key location: $PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME (permissions: 400)"
   print_color "blue" "   🔐 Key strength: 256-bit AES encryption"
   echo
   
   print_color "yellow" "� Critical Information:"
   print_color "gray" "  • Hot wallet private keys are stored in database (encrypted)"
-  print_color "gray" "  • This AES key decrypts those hot wallet keys"
+  print_color "gray" "  • This install key decrypts those hot wallet keys"
   print_color "gray" "  • Without this key: hot wallet becomes permanently inaccessible"
-  print_color "gray" "  • Database backup alone is insufficient - AES key required"
+  print_color "gray" "  • Database backup alone is insufficient - the key is required"
+  print_color "gray" "  • The key lives in the keys folder: $PAYRAM_CORE_DIR/keys"
   echo
   
   print_color "red" "🚨 CRITICAL BACKUP REQUIREMENT:"
-  print_color "red" "  • IMMEDIATELY backup this AES key to secure offline storage"
+  print_color "red" "  • IMMEDIATELY back up the keys folder to secure offline storage"
   print_color "red" "  • Store in multiple secure locations (encrypted USB, safe, etc.)"
   print_color "red" "  • Never store only on this server - hardware failure = key loss"
   print_color "red" "  • Test backup restoration before processing real transactions"
   echo
   
   print_color "blue" "💾 Backup Commands:"
-  print_color "gray" "  # Copy AES key directory to secure location"
-  print_color "gray" "  cp -r $PAYRAM_INFO_DIR/aes /path/to/secure/backup/"
-  print_color "gray" "  # Or backup entire config directory"
-  print_color "gray" "  tar -czf payram-config-backup.tar.gz $PAYRAM_INFO_DIR"
+  print_color "gray" "  # Copy the keys folder to secure location (keeps its permissions)"
+  print_color "gray" "  sudo cp -rp $PAYRAM_CORE_DIR/keys /path/to/secure/backup/"
+  print_color "gray" "  # Or an archive of it"
+  print_color "gray" "  sudo tar -czf payram-keys-backup.tar.gz -C $PAYRAM_CORE_DIR keys"
   echo
   
   print_color "green" "📈 Best Practices:"
@@ -1644,6 +1771,94 @@ generate_aes_key() {
   print_color "gray" "  • Monitor hot wallet activity regularly"
   print_color "gray" "  • Set up automatic cold storage transfers"
   print_color "gray" "  • Test key backup/restore procedures quarterly"
+}
+
+# --- OPTIONAL CONTAINER SETTINGS ---
+# Settings the installer hands to the container when they are set. Each is
+# optional; PayRam uses its own default when it is not passed.
+#   PAYRAM_API_LISTEN                     bind host of the API (default 127.0.0.1;
+#                                         0.0.0.0 restores the pre-v3.13 behaviour)
+#   PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS  allow webhooks to private addresses
+#   PAYRAM_GEO_LOOKUP_URL                 IP lookup service
+# Where a value comes from, first match wins: the environment of this run
+# (use `sudo env NAME=value ./setup_payram.sh ...`: plain sudo drops it),
+# config.env (saved by every run, so updates and the SSL wizard keep it), the
+# existing container (e.g. after a dashboard update). Values go to docker by
+# name, never on the command line: a lookup URL can carry a token.
+PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN)
+# The environment this script was started with: load_configuration sources
+# config.env afterwards, which would otherwise overwrite it.
+for _name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+  printf -v "INVOKED_$_name" '%s' "${!_name:-}"
+done
+unset _name
+
+# Echo the value of NAME from the existing container's environment (nothing
+# when there is no container or it has no such variable).
+detect_container_env_value() {
+  local name="$1" line
+  payram_container_exists || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      "$name="*) printf '%s' "${line#*=}"; return 0 ;;
+    esac
+  done < <(docker inspect --type container payram --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null)
+  return 0
+}
+
+# Succeed when VALUE is an acceptable value for NAME. The character sets
+# exclude quotes, $, backticks, backslashes and whitespace: the value is
+# written to config.env, which every run sources as root.
+is_valid_passthrough_value() {
+  local name="$1" value="$2" pattern
+  [[ -z "$value" ]] && return 0
+  # Length is checked apart from the pattern: a repeat count above 255 is not
+  # valid in the regular expressions of macOS.
+  (( ${#value} <= 2000 )) || return 1
+  case "$name" in
+    PAYRAM_API_LISTEN)
+      pattern='^[][A-Za-z0-9.:_-]+$' ;;
+    PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS)
+      pattern='^[][A-Za-z0-9.,:/_*-]+$' ;;
+    PAYRAM_GEO_LOOKUP_URL)
+      pattern='^https?://[][A-Za-z0-9._~:/?#@%&=+,;{}-]+$' ;;
+    *)
+      return 1 ;;
+  esac
+  [[ "$value" =~ $pattern ]]
+}
+
+# True when a restart is not enough: a setting differs from what the existing
+# container runs with (a restart keeps the container's old environment).
+passthrough_env_differs_from_container() {
+  local name
+  for name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+    [[ "${!name:-}" == "$(detect_container_env_value "$name")" ]] || return 0
+  done
+  return 1
+}
+
+# Set the optional container settings (see above) and check them. Returns 1
+# with an error message when a value is not acceptable; nothing is changed
+# before the caller sees that.
+resolve_passthrough_env() {
+  local name invoked value
+  for name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+    invoked="INVOKED_$name"
+    if [[ -n "${!invoked:-}" ]]; then
+      printf -v "$name" '%s' "${!invoked}"
+    elif [[ -z "${!name+x}" ]]; then
+      # Not in this run's environment and no line in config.env: an install
+      # that predates the setting keeps what its container already runs with.
+      printf -v "$name" '%s' "$(detect_container_env_value "$name")"
+    fi
+    value="${!name:-}"
+    if ! is_valid_passthrough_value "$name" "$value"; then
+      log "ERROR" "$name has a value this installer does not accept (allowed: letters, digits and . : _ - and, for the URL, the usual URL characters; no quotes, spaces or \$)"
+      return 1
+    fi
+  done
+  return 0
 }
 
 # Configuration file management
@@ -1658,6 +1873,12 @@ save_configuration() {
   # Write configuration with restrictive permissions.
   # RETAINED_PORTS uses ${VAR-default}, not ${VAR:-default}: an empty value
   # set by build_publish_args is a decision to publish nothing and is kept.
+  # The install key stays in config.env only while the container has not yet
+  # stored it in keys/install.key; from then on config.env no longer carries it.
+  local saved_install_key=""
+  if [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && ! install_key_persisted_by_core; then
+    saved_install_key="${AES_KEY:-}"
+  fi
   umask 077
   cat > "$config_file" << EOL
 # PayRam Configuration - Generated $(date)
@@ -1667,7 +1888,14 @@ save_configuration() {
 IMAGE_TAG="${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
 NETWORK_TYPE="${NETWORK_TYPE:-mainnet}"
 SERVER="${SERVER:-PRODUCTION}"
-AES_KEY="${AES_KEY:-}"
+# Install key: kept here only until PayRam has stored it in
+# $PAYRAM_CORE_DIR/keys/install.key (the keys folder; back it up).
+AES_KEY="$saved_install_key"
+
+# Optional container settings (empty = PayRam default)
+PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS="${PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS:-}"
+PAYRAM_GEO_LOOKUP_URL="${PAYRAM_GEO_LOOKUP_URL:-}"
+PAYRAM_API_LISTEN="${PAYRAM_API_LISTEN:-}"
 
 # Published host ports retained across updates (space-separated
 # host:container[/proto] tokens). Set from the install-time port mapping;
@@ -1724,6 +1952,9 @@ load_configuration() {
     fi
   done
   
+  resolve_install_key
+  resolve_passthrough_env || return 1
+
   log "SUCCESS" "Configuration loaded successfully"
   return 0
 }
@@ -1791,6 +2022,9 @@ PRIMARY_PORT_MAPPING=""
 # updated into having fewer ports than it had. Never reached on a fresh
 # install, where PRIMARY_PORT_MAPPING is always set.
 # 5432 is left out on purpose: see DATABASE_CONTAINER_PORT below.
+# 8080 (the API) is here only for installs that already had it; a new install
+# never publishes it, and from v3.13 the API listens on loopback inside the
+# container unless PAYRAM_API_LISTEN says otherwise.
 LEGACY_FALLBACK_PORTS=("80:80" "443:443" "8080:8080" "8443:8443")
 
 # The bundled PostgreSQL's port inside the container. Installs made before
@@ -2078,29 +2312,57 @@ run_payram_container() {
     vol_postgres="$PAYRAM_CORE_DIR/db/postgres:/var/lib/payram/db/postgres"
   fi
   vol_logs="$PAYRAM_CORE_DIR/log/supervisord:/var/log"
+
+  # The install key is in keys/install.key, which the container reads.
+  persist_install_key || return 1
+
+  # Secrets and optional settings go to docker by name (-e NAME), with the
+  # value in docker's environment, so they never appear in `ps` (the database
+  # password of an external database is one of them). AES_KEY is
+  # handed over only when install_key_env_needed says so (an image older
+  # than v3.13, or the first start of v3.13 on an install that predates the
+  # key file); a new install never passes it.
+  local env_args=() name
+  if install_key_env_needed; then
+    env_args+=(-e AES_KEY)
+  fi
+  for name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+    if [[ -n "${!name:-}" ]]; then
+      env_args+=(-e "$name")
+    fi
+  done
+
+  # The subshell exports the values for this one docker call only.
   # ${PUBLISH_ARGS[@]+...}: PUBLISH_ARGS is empty when no port is published,
   # and an empty array under `set -u` is an error on bash < 4.4 (incl. macOS
-  # bash 3.2).
-  docker run -d \
-    --name payram \
-    --restart unless-stopped \
-    ${PUBLISH_ARGS[@]+"${PUBLISH_ARGS[@]}"} \
-    -e AES_KEY="$AES_KEY" \
-    -e BLOCKCHAIN_NETWORK_TYPE="$NETWORK_TYPE" \
-    -e SERVER="$SERVER" \
-    -e POSTGRES_SSLMODE="$POSTGRES_SSLMODE" \
-    -e POSTGRES_HOST="$DB_HOST" \
-    -e POSTGRES_PORT="$DB_PORT" \
-    -e POSTGRES_DATABASE="$DB_NAME" \
-    -e POSTGRES_USERNAME="$DB_USER" \
-    -e POSTGRES_PASSWORD="$DB_PASSWORD" \
-    -e SSL_CERT_PATH="$SSL_CERT_PATH" \
-    -e PAYMENTS_APP_SERVER_URL="https://x.payram.com" \
-    -v "$PAYRAM_CORE_DIR":/root/payram \
-    -v "$vol_logs" \
-    -v "$vol_postgres" \
-    -v /etc/letsencrypt:/etc/letsencrypt:ro \
-    "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+  # bash 3.2). The same goes for env_args.
+  (
+    for name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+      if [[ -n "${!name:-}" ]]; then export "$name"; fi
+    done
+    if install_key_env_needed; then export AES_KEY; fi
+    export POSTGRES_PASSWORD="$DB_PASSWORD"
+    docker run -d \
+      --name payram \
+      --restart unless-stopped \
+      ${PUBLISH_ARGS[@]+"${PUBLISH_ARGS[@]}"} \
+      ${env_args[@]+"${env_args[@]}"} \
+      -e BLOCKCHAIN_NETWORK_TYPE="$NETWORK_TYPE" \
+      -e SERVER="$SERVER" \
+      -e POSTGRES_SSLMODE="$POSTGRES_SSLMODE" \
+      -e POSTGRES_HOST="$DB_HOST" \
+      -e POSTGRES_PORT="$DB_PORT" \
+      -e POSTGRES_DATABASE="$DB_NAME" \
+      -e POSTGRES_USERNAME="$DB_USER" \
+      -e POSTGRES_PASSWORD \
+      -e SSL_CERT_PATH="$SSL_CERT_PATH" \
+      -e PAYMENTS_APP_SERVER_URL="https://x.payram.com" \
+      -v "$PAYRAM_CORE_DIR":/root/payram \
+      -v "$vol_logs" \
+      -v "$vol_postgres" \
+      -v /etc/letsencrypt:/etc/letsencrypt:ro \
+      "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+  )
 }
 
 # Container deployment
@@ -2150,7 +2412,10 @@ deploy_payram_container() {
     mkdir -p "$PAYRAM_CORE_DIR"/{log/supervisord,db/postgres}
   fi
   if [[ "$ORIGINAL_USER" != "root" ]]; then
-    chown -R "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" "$PAYRAM_CORE_DIR"
+    # Not the keys folder: it stays with root (and, inside the container,
+    # the key group) so only PayRam and root can read the install key.
+    find "$PAYRAM_CORE_DIR" -path "$PAYRAM_CORE_DIR/keys" -prune -o \
+      -exec chown -h "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" {} +
   fi
 
   log "INFO" "Starting PayRam container..."
@@ -2171,6 +2436,7 @@ deploy_payram_container() {
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
+    finish_install_key_handoff
     
     return 0
   else
@@ -2450,15 +2716,17 @@ update_payram_container() {
   local is_same_version=false
   if [[ "$IMAGE_TAG" == "$current_tag" ]]; then
     is_same_version=true
-    if payram_container_exists && ! publishes_database_port; then
+    if payram_container_exists && ! publishes_database_port && ! passthrough_env_differs_from_container; then
       log "INFO" "Same version selected — restarting container without re-pulling..."
       restart_payram_container || return 1
       log "SUCCESS" "PayRam restarted on $IMAGE_TAG"
       install_payram_updater
       return 0
     fi
-    if payram_container_exists; then
+    if payram_container_exists && publishes_database_port; then
       log "INFO" "Same version selected, but the container still publishes the database port — recreating it from the local image without that port..."
+    elif payram_container_exists; then
+      log "INFO" "Same version selected, but an optional container setting changed — recreating the container from the local image with it..."
     else
       log "INFO" "Same version selected, but there is no PayRam container (an earlier update may have stopped part-way) — starting $IMAGE_TAG..."
     fi
@@ -2483,6 +2751,13 @@ deploy_payram_container_update() {
   if [[ -z "$AES_KEY" ]]; then
     generate_aes_key
   fi
+  if install_key_persisted_by_core && image_tag_predates_key_file "${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"; then
+    log "WARN" "This install already runs v3.13 or newer, and ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} is older. v3.13 re-seals stored values and changes the database login; going back needs 'docker exec payram payram prepare-rollback' first (the dashboard updater runs it). This script does not."
+  fi
+  # An install made before v3.13 keeps its key in config.env or in
+  # ~/.payraminfo/aes/: save it to keys/install.key now, before anything is
+  # stopped. The old file stays where it is.
+  persist_install_key || return 1
 
   if [[ "$is_same_version" == true ]] && docker image inspect "$image" >/dev/null 2>&1; then
     log "INFO" "Using the local image $image (nothing to download)"
@@ -2524,6 +2799,7 @@ deploy_payram_container_update() {
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
+    finish_install_key_handoff
 
     if [[ "$is_same_version" != true ]]; then
       log "INFO" "Cleaning up old PayRam images..."
@@ -2544,6 +2820,9 @@ deploy_payram_container_update() {
 # Recreate PayRam container with updated env — data is NEVER deleted (no docker rm -v)
 reconfigure_container() {
   log "INFO" "Recreating PayRam container with updated configuration..."
+
+  # Save the install key to keys/install.key before anything is stopped.
+  persist_install_key || return 1
 
   # Retain the existing container's published ports across the recreate
   # (must run before the docker rm below).
@@ -2918,7 +3197,7 @@ reset_payram_environment() {
   echo
   print_color "yellow" "This will permanently delete ALL PayRam data including:"
   print_color "red" "  💀 PayRam container and ALL persistent data"
-  print_color "red" "  🔑 AES encryption keys (hot wallet access lost forever)"
+  print_color "red" "  🔑 The keys folder with the install key (hot wallet access lost forever)"
   print_color "red" "  🗄️  Database data (transaction history, configurations)"
   print_color "red" "  📄 Configuration files and custom SSL certificates"
   print_color "red" "  🔒 Let's Encrypt certificates and renewal settings"
@@ -2928,7 +3207,7 @@ reset_payram_environment() {
   
   print_color "red" "🔥 Hot Wallet Impact:"
   print_color "red" "  • Any funds in hot wallet will become PERMANENTLY INACCESSIBLE"
-  print_color "red" "  • AES key deletion = no way to decrypt hot wallet private keys"
+  print_color "red" "  • Install key deletion = no way to decrypt hot wallet private keys"
   print_color "red" "  • This action CANNOT be undone - backup first!"
   echo
   
@@ -2948,7 +3227,7 @@ reset_payram_environment() {
   print_color "gray" "  • Config directory: $PAYRAM_INFO_DIR"
   [[ -d "$PAYRAM_INFO_DIR" ]] && print_color "gray" "    └─ Status: ✅ Exists ($(du -sh "$PAYRAM_INFO_DIR" 2>/dev/null | cut -f1) - will remove)" || print_color "gray" "    └─ Status: ❌ Not found"
   if [[ -d "$PAYRAM_INFO_DIR" ]]; then
-    [[ -d "$PAYRAM_INFO_DIR/aes" ]] && print_color "gray" "    └─ AES keys: ✅ Found (will remove)" || print_color "gray" "    └─ AES keys: ❌ Not found"
+    [[ -d "$PAYRAM_INFO_DIR/aes" ]] && print_color "gray" "    └─ AES keys (before v3.13): ✅ Found (will remove)" || print_color "gray" "    └─ AES keys (before v3.13): ❌ Not found"
     [[ -f "$PAYRAM_INFO_DIR/config.env" ]] && print_color "gray" "    └─ Config file: ✅ Found (will remove)" || print_color "gray" "    └─ Config file: ❌ Not found"
   fi
   echo
@@ -2957,6 +3236,7 @@ reset_payram_environment() {
   [[ -d "$PAYRAM_CORE_DIR" ]] && print_color "gray" "    └─ Status: ✅ Exists ($(du -sh "$PAYRAM_CORE_DIR" 2>/dev/null | cut -f1) - will remove)" || print_color "gray" "    └─ Status: ❌ Not found"
   if [[ -d "$PAYRAM_CORE_DIR" ]]; then
     [[ -d "$PAYRAM_CORE_DIR/db" ]] && print_color "gray" "    └─ Database: ✅ Found (will remove)" || print_color "gray" "    └─ Database: ❌ Not found"
+    [[ -d "$PAYRAM_CORE_DIR/keys" ]] && print_color "gray" "    └─ Keys folder (install key): ✅ Found (will remove)" || print_color "gray" "    └─ Keys folder (install key): ❌ Not found"
     [[ -d "$PAYRAM_CORE_DIR/logs" ]] && print_color "gray" "    └─ Logs: ✅ Found (will remove)" || print_color "gray" "    └─ Logs: ❌ Not found"
   fi
   echo
@@ -3209,7 +3489,7 @@ reset_payram_environment() {
     print_color "blue" "📋 Summary of actions performed:"
     print_color "gray" "  • Docker containers and images removed"
     print_color "gray" "  • Configuration and data directories deleted"
-    print_color "gray" "  • AES encryption keys permanently deleted"
+    print_color "gray" "  • Install key and keys folder permanently deleted"
     print_color "gray" "  • Certificate renewal hooks removed"
     print_color "gray" "  • Cron jobs cleaned up"
     echo
@@ -3807,6 +4087,23 @@ OPTIONS:
     --debug                 Enable debug logging
     -h, --help              Show this help message
 
+OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on updates):
+    PAYRAM_API_LISTEN                      Bind host of the API (default 127.0.0.1; 0.0.0.0 restores
+                                           the pre-v3.13 all-interfaces behaviour)
+    PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS   Allow webhooks to private addresses
+    PAYRAM_GEO_LOOKUP_URL                  IP lookup service URL
+    Plain sudo drops these; pass them through env, for example:
+      sudo env PAYRAM_API_LISTEN=0.0.0.0 bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'
+
+THE INSTALL KEY:
+    The key that decrypts your hot wallet keys is stored in the keys folder,
+    ~/.payram-core/keys/install.key (mode 0400). It is not in the container's
+    environment. Back up the whole keys folder together with the database:
+    without the key, the hot wallet cannot be recovered.
+      sudo tar -czf payram-keys-backup.tar.gz -C ~/.payram-core keys
+    Installs from before v3.13 are migrated on the next --update; the old
+    ~/.payraminfo/aes/<key> file is left in place and no new ones are created.
+
 
 REMOTE COMMANDS:
 
@@ -4102,6 +4399,12 @@ main() {
   # Step 3: Setup directories and defaults
   get_payram_directories
   set_configuration_defaults
+
+  # Optional container settings from this run's environment: refuse a bad
+  # value now, before anything is installed.
+  if ! resolve_passthrough_env; then
+    exit 1
+  fi
   
   # Apply testnet mode if selected
   if [[ "$testnet_mode" == true ]]; then
@@ -4164,10 +4467,11 @@ main() {
   echo
   
   print_color "blue" "💾 Persistent Storage:"
-  print_color "gray" "  • Config & AES keys: $PAYRAM_INFO_DIR"
+  print_color "gray" "  • Configuration: $PAYRAM_INFO_DIR"
+  print_color "gray" "  • Install key (keys folder): $PAYRAM_CORE_DIR/keys"
   print_color "gray" "  • Application data: $PAYRAM_CORE_DIR"
   print_color "gray" "  • Required space: 5GB minimum, 10GB recommended"
-  print_color "gray" "  • Backup critical: AES key + database data"
+  print_color "gray" "  • Backup critical: the keys folder + database data"
   echo
   
   read -e -p "Press [Enter] to deploy PayRam container..."

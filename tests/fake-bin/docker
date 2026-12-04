@@ -6,6 +6,7 @@
 #   container/image    image reference the container was created from
 #   container/ports    published "[ip:]host:container[/proto]" tokens, one per line
 #   container/running  present while the container runs
+#   container/env      the container's environment, one NAME=value per line
 #   images/<ref>       a local image; the file holds its ID
 #
 # Failure switches: FAKE_PULL_FAIL (pulls fail, like a Docker Hub rate limit),
@@ -37,6 +38,7 @@ case "${1:-}" in
     case "$fmt" in
       *Config.Image*) cat "$ct/image"; echo ;;
       *PortBindings*) cat "$ct/ports" 2>/dev/null ;;
+      *Config.Env*) cat "$ct/env" 2>/dev/null ;;
       "") echo "[{}]" ;;
     esac
     exit 0 ;;
@@ -113,12 +115,20 @@ case "${1:-}" in
     mkdir -p "$ct"
     printf '%s' "$ref" > "$ct/image"
     : > "$ct/ports"
-    prev=""
+    prev=""; prev2=""
     for a in "$@"; do
       [[ "$prev" == "--publish" ]] && printf '%s\n' "${a%/tcp}" >> "$ct/ports"
       prev="$a"
     done
     echo "$*" > "$st/lastrun"
+    # What the container would get through docker's own environment: the
+    # `-e NAME` flags take their value from here, not from the command line.
+    : > "$ct/env"
+    for a in "$@"; do
+      if [[ "$prev2" == "-e" && "$a" != *=* ]]; then printf '%s=%s\n' "$a" "${!a:-}" >> "$ct/env"; fi
+      if [[ "$prev2" == "-e" && "$a" == *=* ]]; then printf '%s\n' "$a" >> "$ct/env"; fi
+      prev2="$a"
+    done
     if [[ -n "${FAKE_RUN_FAIL:-}" ]]; then
       echo "docker: Error response from daemon: Bind for 0.0.0.0:80 failed: port is already allocated." >&2
       exit 125

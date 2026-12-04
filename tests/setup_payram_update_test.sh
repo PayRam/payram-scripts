@@ -97,6 +97,34 @@ write_config() {
   } > "$HOME_DIR/.payraminfo/config.env"
 }
 
+# set_config NAME VALUE: add a line to config.env; the last line wins when it is sourced.
+set_config() { printf '%s="%s"\n' "$1" "$2" >> "$HOME_DIR/.payraminfo/config.env"; }
+
+# Where the install key lives on the host (the bind mount of /root/payram).
+KEYS_REL=".payram-core/keys"
+keys_dir() { printf '%s' "$HOME_DIR/$KEYS_REL"; }
+# add_key_file KEY [marker]: a keys folder as v3.13 leaves it.
+add_key_file() {
+  mkdir -p "$(keys_dir)"
+  printf '%s' "$1" > "$(keys_dir)/install.key"
+  chmod 0440 "$(keys_dir)/install.key"
+  if [[ "${2:-}" == "marker" ]]; then : > "$(keys_dir)/.install-key-in-file"; fi
+}
+# add_marker: the container has stored the key itself.
+add_marker() { mkdir -p "$(keys_dir)"; : > "$(keys_dir)/.install-key-in-file"; }
+# add_legacy_aes_file KEY: ~/.payraminfo/aes/<key> as installers before v3.13 wrote it.
+add_legacy_aes_file() {
+  mkdir -p "$HOME_DIR/.payraminfo/aes"
+  printf 'AES_KEY=%s\n' "$1" > "$HOME_DIR/.payraminfo/aes/$1"
+  chmod 600 "$HOME_DIR/.payraminfo/aes/$1"
+}
+# add_container_env "NAME=value ...": the environment the existing container runs with.
+add_container_env() {
+  local pair
+  mkdir -p "$STATE/container"
+  for pair in "$@"; do printf '%s\n' "$pair" >> "$STATE/container/env"; done
+}
+
 # run_setup "CODE" KEYSTROKES [NEW_IMAGE_TAG]: runs CODE in a shell that has
 # sourced setup_payram.sh with the same options main runs under. KEYSTROKES
 # answer the prompts (printf format: "2\n\n" picks option 2, then Enter).
@@ -127,7 +155,7 @@ fail() {
 }
 
 expect_rc() {
-  if [[ "$RC" == "$1" ]]; then pass; else fail "exit status $RC, expected $1"; fi
+  if [[ "$RC" == "$1" ]]; then pass; else fail "exit status $RC, expected $1; last output: $(tail -3 "$CASE_DIR/out" | tr '\n' ' ' | cut -c1-300)"; fi
 }
 expect_called() {
   if grep -q -E -- "$1" "$STATE/calls"; then pass; else fail "no call matching: $1"; fi
@@ -192,6 +220,34 @@ expect_config_ports() {
   actual="$(set +u; source "$HOME_DIR/.payraminfo/config.env"; printf '%s\n' ${RETAINED_PORTS-<unset>} | sort | tr '\n' ' ' | sed 's/ *$//')"
   expected="$(printf '%s\n' $1 | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ *$//')"
   if [[ "$actual" == "$expected" ]]; then pass; else fail "config.env RETAINED_PORTS '$actual', expected '$expected'"; fi
+}
+
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+# expect_key_file VALUE: keys/install.key holds exactly VALUE.
+expect_key_file() {
+  local f actual
+  f="$(keys_dir)/install.key"
+  if [[ ! -f "$f" ]]; then fail "no $f"; return; fi
+  actual="$(cat "$f")"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "install.key holds '$actual', expected '$1'"; fi
+}
+# expect_key_file_mode MODE: the mode of keys/install.key.
+expect_key_file_mode() {
+  local actual
+  actual="$(file_mode "$(keys_dir)/install.key" 2>/dev/null)"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "install.key mode '$actual', expected '$1'"; fi
+}
+# expect_container_env NAME VALUE / expect_no_container_env NAME: what the
+# container was started with (tests/fake-bin/docker records it).
+expect_container_env() {
+  if grep -q -x -F -- "$1=$2" "$STATE/container/env" 2>/dev/null; then pass; else fail "container env lacks $1=$2"; fi
+}
+expect_no_container_env() {
+  if grep -q -E -- "^$1=" "$STATE/container/env" 2>/dev/null; then fail "container env has $1"; else pass; fi
+}
+# expect_no_secret_in_calls VALUE: the value is on no docker command line.
+expect_no_secret_in_calls() {
+  if grep -q -F -- "$1" "$STATE/calls"; then fail "docker was called with the secret on its command line"; else pass; fi
 }
 
 # --- scenarios ----------------------------------------------------------------
@@ -503,6 +559,217 @@ test_fresh_install_publishes_primary_mapping() {
   expect_container "$CURRENT" running
   expect_ports "80:80 443:443"
   expect_order "^docker pull $CURRENT" "^docker run"
+}
+
+# --- v3.13: the install key and the optional container settings ----------------
+V313="payramapp/payram:3.13.0"
+V312="payramapp/payram:3.12.0"
+KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# A new install writes the key it generates to keys/install.key (mode 0400),
+# starts the container without AES_KEY, creates no file named after the key,
+# and publishes neither 5432 nor 8080.
+test_new_install_writes_key_file_and_no_aes_env() {
+  local key
+  new_case new-install-key-file
+  write_config 3.13.0 -
+  set_config AES_KEY ""
+  run_setup "get_payram_directories; load_configuration; PRIMARY_PORT_MAPPING='80:80 443:443'; deploy_payram_container" "\n"
+  expect_rc 0
+  expect_container "$V313" running
+  key="$(cat "$(keys_dir)/install.key" 2>/dev/null)"
+  if [[ "$key" =~ ^[0-9a-f]{64}$ ]]; then pass; else fail "install.key does not hold a 64-digit hex key: '$key'"; fi
+  expect_key_file_mode 400
+  expect_not_called "AES_KEY"
+  expect_no_container_env AES_KEY
+  expect_no_secret_in_calls "$key"
+  expect_not_called "test-db-password"
+  expect_config AES_KEY ""
+  if [[ -e "$HOME_DIR/.payraminfo/aes" ]]; then fail "a file named after the key was created in ~/.payraminfo/aes"; else pass; fi
+  expect_ports "80:80 443:443"
+  expect_not_called "--publish [^ ]*8080"
+  expect_not_called "--publish [^ ]*5432"
+  expect_no_output "quantum"
+}
+
+# An existing install keeps its key in config.env and in ~/.payraminfo/aes/<key>.
+# The first v3.13 update saves it to keys/install.key, leaves the old file in
+# place, and hands the key to the container once (by name, not on the command
+# line) so startup can store it. config.env keeps it until the container has.
+test_existing_install_migrates_old_key_file() {
+  new_case migrate-old-key-file
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config AES_KEY "$KEY"
+  add_legacy_aes_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"
+  add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$V313" running
+  expect_key_file "$KEY"
+  expect_key_file_mode 400
+  if [[ "$(cat "$HOME_DIR/.payraminfo/aes/$KEY")" == "AES_KEY=$KEY" ]]; then pass; else fail "the old key file was changed"; fi
+  expect_called "^docker run .* -e AES_KEY( |$)"
+  expect_container_env AES_KEY "$KEY"
+  expect_no_secret_in_calls "$KEY"
+  expect_config AES_KEY "$KEY"
+}
+
+# Once the container has stored the key (the marker exists), it is not passed
+# again and config.env stops carrying it.
+test_key_is_not_passed_after_the_container_stored_it() {
+  new_case key-not-passed-after-marker
+  write_config 3.13.0 "$WEB_PORTS"
+  set_config AES_KEY "$KEY"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_container "payramapp/payram:3.13.1" running
+  expect_not_called "AES_KEY"
+  expect_no_container_env AES_KEY
+  expect_config AES_KEY ""
+  expect_key_file "$KEY"
+}
+
+# The key of an install whose config.env lost it is found in the single old
+# key file; PayRam is never started with a freshly generated key instead.
+test_key_recovered_from_old_key_file_when_config_lacks_it() {
+  new_case key-from-old-file
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config AES_KEY ""
+  add_legacy_aes_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"
+  add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_key_file "$KEY"
+  expect_container_env AES_KEY "$KEY"
+  expect_no_output "Generating secure AES-256"
+}
+
+# keys/install.key is what PayRam reads: when it differs from the saved key,
+# it wins, is never overwritten, and the merchant is told.
+test_key_file_wins_over_saved_key() {
+  new_case key-file-wins
+  write_config 3.13.0 "$WEB_PORTS"
+  set_config AES_KEY "saved-key-that-differs"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_output "differs from"
+  expect_key_file "$KEY"
+  expect_no_secret_in_calls "saved-key-that-differs"
+}
+
+# An image older than v3.13 reads the key from its environment only, so it is
+# handed over (by name) even when the key file already exists.
+test_image_older_than_v313_still_gets_the_key() {
+  new_case old-image-gets-key
+  write_config 3.11.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "payramapp/payram:3.11.0" "$WEB_PORTS"
+  add_image "payramapp/payram:3.11.0"
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_container "$V312" running
+  expect_container_env AES_KEY "$KEY"
+  expect_no_secret_in_calls "$KEY"
+}
+
+# The three optional settings reach the container, by name (a lookup URL can
+# carry a token), are saved in config.env, and survive the next update and the
+# SSL wizard's recreate without being set again.
+test_optional_settings_reach_the_container_and_survive_updates() {
+  new_case optional-settings
+  local url='https://geo.example/{ip}?token=s3cret'
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  PAYRAM_API_LISTEN=0.0.0.0 PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS=true PAYRAM_GEO_LOOKUP_URL="$url" \
+    run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS true
+  expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
+  expect_called "^docker run .* -e PAYRAM_API_LISTEN( |$)"
+  expect_no_secret_in_calls "s3cret"
+  expect_config PAYRAM_API_LISTEN 0.0.0.0
+  expect_config PAYRAM_GEO_LOOKUP_URL "$url"
+  # The next update, with nothing set in the environment.
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
+  # The SSL wizard recreates from config.env.
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS true
+  expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
+  # Settings left out stay out: a new install gets PayRam's defaults.
+  new_case optional-settings-unset
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS
+  expect_no_container_env PAYRAM_GEO_LOOKUP_URL
+  expect_not_called "PAYRAM_API_LISTEN"
+}
+
+# A container already started with a setting (for example after a dashboard
+# update) keeps it when the installer recreates it and config.env has none.
+test_optional_settings_are_kept_from_the_running_container() {
+  new_case optional-settings-from-container
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_container_env "PATH=/usr/bin" "PAYRAM_API_LISTEN=0.0.0.0"
+  add_image "$V313"
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_config PAYRAM_API_LISTEN 0.0.0.0
+}
+
+# config.env is sourced as root on every run: a value that could carry shell
+# syntax is refused before anything is stopped, and never reaches the file.
+test_unsafe_optional_setting_is_refused_before_anything_changes() {
+  local bad
+  new_case unsafe-optional-setting
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  for bad in '0.0.0.0"; touch '"$CASE_DIR"'/pwned; "' '$(touch '"$CASE_DIR"'/pwned)' 'a b'; do
+    PAYRAM_API_LISTEN="$bad" run_update "2\n\n" 3.13.0
+    expect_rc 1
+    expect_not_called "^docker (stop|rm|run|restart)"
+    expect_container "$V313" running
+    expect_config PAYRAM_API_LISTEN "<unset>"
+    if [[ -e "$CASE_DIR/pwned" ]]; then fail "a setting value was executed"; else pass; fi
+  done
+  PAYRAM_GEO_LOOKUP_URL='http://x/$(id)' run_update "2\n\n" 3.13.0
+  expect_rc 1
+  expect_not_called "^docker (stop|rm|run|restart)"
+}
+
+# The installer no longer calls its randomness "quantum-secure".
+test_no_quantum_wording() {
+  new_case no-quantum-wording
+  if grep -n -i "quantum" "$SETUP_SCRIPT" > "$CASE_DIR/quantum" 2>&1; then
+    fail "setup_payram.sh still says: $(head -1 "$CASE_DIR/quantum")"
+  else
+    pass
+  fi
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
