@@ -1122,8 +1122,11 @@ test_downgrade_refused_by_prepare_rollback_changes_nothing() {
 }
 
 # A partial prepare (exit 3) leaves the rollback lock on a container that is
-# still up: it is cancelled while it can still be reached, and nothing is stopped.
-test_downgrade_partial_prepare_is_cancelled_while_the_container_is_up() {
+# still up, with some programs stopped: the lock is cancelled while it can still
+# be reached, PayRam is restarted so every program starts again, the script waits
+# for it to answer and says what happened. Nothing is stopped or replaced for the
+# older version.
+test_downgrade_partial_prepare_is_cancelled_and_restarted() {
   new_case downgrade-partial
   write_config 3.13.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
@@ -1133,12 +1136,48 @@ test_downgrade_partial_prepare_is_cancelled_while_the_container_is_up() {
   expect_output "stopped 2 of 5 programs"
   expect_called '^docker exec payram /payram cancel-rollback$'
   expect_order '/payram prepare-rollback' '/payram cancel-rollback'
-  expect_not_called '^docker (stop|rm|run) '
+  expect_order '/payram cancel-rollback' '^docker restart payram'
+  expect_not_called '^docker (stop|rm|run|start) '
   if [[ -e "$STATE/container/prepared" ]]; then fail "the rollback lock is still on the container"; else pass; fi
+  expect_container "$V313" running
+  expect_output "PayRam is running again on the newer version"
+  expect_no_output "if it does not, restart it"
+}
+
+# A prepared container that is stopped exits at once when started, and its
+# cancel-rollback cannot run: it is replaced from the same image and spec (ports,
+# settings), never `docker start`ed or restarted.
+test_downgrade_partial_prepare_of_a_stopped_container_is_replaced() {
+  new_case downgrade-partial-stopped
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_STOPS=1 FAKE_PREPARE_EXIT=3 FAKE_PREPARE_JSON='{"ok":false,"changed":true,"error":"failed after the commit"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called '^docker (start|restart) '
+  expect_called '^docker rm '
+  expect_called "^docker run .*payramapp/payram:3.13.0"
+  expect_not_called "^docker run .*payramapp/payram:3.12.0"
+  expect_container "$V313" running
+  expect_ports "$WEB_PORTS"
+  if [[ -e "$STATE/container/prepared" ]]; then fail "the new container carries the rollback lock"; else pass; fi
+  expect_output "replaced"
+}
+
+# A restart that fails after a successful cancel is followed by a replacement.
+test_downgrade_failed_restart_after_cancel_is_replaced() {
+  new_case downgrade-partial-restart-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_RESTART_FAIL=1 FAKE_PREPARE_EXIT=3 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_called '^docker restart payram'
+  expect_called "^docker run .*payramapp/payram:3.13.0"
   expect_container "$V313" running
 }
 
-# When cancel-rollback fails too, the merchant gets the exact commands.
+# When cancel-rollback fails too and the container is up, the merchant gets the exact commands.
 test_downgrade_failed_cancel_prints_the_commands() {
   new_case downgrade-cancel-fails
   write_config 3.13.0 "$WEB_PORTS"
@@ -1147,7 +1186,7 @@ test_downgrade_failed_cancel_prints_the_commands() {
   FAKE_PREPARE_EXIT=3 FAKE_CANCEL_EXIT=1 run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_output "docker exec payram /payram cancel-rollback"
-  expect_not_called '^docker (stop|rm|run) '
+  expect_not_called '^docker (stop|rm|run|restart|start) '
 }
 
 # Where nothing can have changed (an exit status that means "could not run"),

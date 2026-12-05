@@ -18,7 +18,9 @@
 # FAKE_RUN_FAIL (the container is created but cannot start, like a taken port),
 # FAKE_RESTART_FAIL (restart/start fail), FAKE_RM_FAIL (rm fails),
 # FAKE_PREPARE_EXIT / FAKE_PREPARE_JSON (what prepare-rollback exits with and
-# prints; default 0 and {"ok":true,"changed":true}), FAKE_CANCEL_EXIT.
+# prints; default 0 and {"ok":true,"changed":true}), FAKE_PREPARE_STOPS (the
+# container is stopped after prepare-rollback, like a failure past its commit),
+# FAKE_CANCEL_EXIT.
 set -u
 st="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE is not set}"
 ct="$st/container"
@@ -164,6 +166,7 @@ case "${1:-}" in
         echo "stopping programs" >&2
         rc="${FAKE_PREPARE_EXIT:-0}"
         if [[ "$rc" == 0 || "$rc" == 3 ]]; then touch "$ct/prepared"; fi
+        if [[ -n "${FAKE_PREPARE_STOPS:-}" ]]; then rm -f "$ct/running"; fi
         default_json='{"ok":true,"changed":true}'
         printf '%s\n' "${FAKE_PREPARE_JSON:-$default_json}"
         exit "$rc" ;;
