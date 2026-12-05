@@ -44,6 +44,7 @@ bash -n setup_payram_shopify.sh
 # Run as a regular user, on macOS bash 3.2 (/bin/bash) and on bash 5.
 bash tests/setup_payram_update_test.sh
 bash tests/setup_payram_agents_mcp_test.sh
+bash tests/setup_payram_agents_api_key_test.sh
 
 # Run the installer locally (root needed for system/Docker changes)
 sudo ./setup_payram.sh --testnet          # recommended for first run
