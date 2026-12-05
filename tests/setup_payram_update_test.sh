@@ -970,8 +970,23 @@ test_backup_hints_use_the_peer_login() {
   else
     pass
   fi
-  if [[ "$(grep -c 'docker exec -u postgres payram pg_dump -d payram' "$SETUP_SCRIPT")" -ge 4 ]]; then pass; else fail "fewer than 4 peer-login pg_dump hints"; fi
+  # One owner for the command (a comment may quote it) and every hint goes through it.
+  if [[ "$(grep -v '^[[:space:]]*#' "$SETUP_SCRIPT" | grep -c 'docker exec -u postgres payram pg_dump')" -eq 1 ]]; then pass; else fail "the pg_dump command is not written exactly once"; fi
+  if [[ "$(grep -v '^[[:space:]]*#' "$SETUP_SCRIPT" | grep -c 'print_database_backup_hint ')" -ge 4 ]]; then pass; else fail "fewer than 4 hints use print_database_backup_hint"; fi
   if grep -q "payram/payram123" "$SETUP_SCRIPT"; then fail "the script still presents payram/payram123 as the database login"; else pass; fi
+
+  # Bundled database: the peer-login dump, also in the form for a stopped container.
+  run_setup 'DB_HOST=localhost; print_database_backup_hint backup.sql; print_database_backup_hint backup.sql stopped' ""
+  expect_rc 0
+  expect_output "docker exec -u postgres payram pg_dump -d payram > backup.sql"
+  expect_output "docker start payram && docker exec -u postgres payram pg_dump -d payram > backup.sql && docker stop payram"
+
+  # External database: there is no bundled server to exec into.
+  run_setup 'DB_HOST=db.example.com; print_database_backup_hint backup.sql; print_database_backup_hint backup.sql stopped' ""
+  expect_rc 0
+  expect_output "external database (db.example.com): use your database host's own backup"
+  expect_no_output "docker exec"
+  expect_no_output "docker start"
 }
 
 # core uses the keys folder's db.password for the bundled database but falls back

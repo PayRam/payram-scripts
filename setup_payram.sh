@@ -1054,7 +1054,7 @@ configure_internal_database() {
   
   print_color "blue" "💾 Complete Backup Strategy:"
   print_color "gray" "  # 1. Database backup"
-  print_color "gray" "  docker exec -u postgres payram pg_dump -d payram > backup.sql"
+  print_database_backup_hint backup.sql
   print_color "gray" "  # 2. Keys folder backup (CRITICAL: holds the install key)"
   print_color "gray" "  sudo tar -czf payram-keys-backup.tar.gz -C $PAYRAM_CORE_DIR keys"
   print_color "gray" "  # 3. Configuration backup"
@@ -1568,6 +1568,31 @@ test_postgres_connection() {
   else
     rm -f "$pgpass_file"
     return 1
+  fi
+}
+
+# --- DATABASE BACKUP HINT ---
+# The one place that knows how to dump the database. The bundled PostgreSQL uses
+# peer authentication for the postgres user over the container's local socket
+# and a password login for everything else, so the dump runs as postgres. An
+# external database has no bundled server to exec into.
+BUNDLED_DB_DUMP_COMMAND="docker exec -u postgres payram pg_dump -d payram"
+
+# True when the database is the PostgreSQL inside the PayRam container.
+database_is_bundled() {
+  [[ "${DB_HOST:-localhost}" == "localhost" || "${DB_HOST:-}" == "127.0.0.1" ]]
+}
+
+# print_database_backup_hint [OUTPUT_FILE] [stopped]: one hint line. "stopped" is
+# the form for a container that is not running.
+print_database_backup_hint() {
+  local out="${1:-backup.sql}"
+  if ! database_is_bundled; then
+    print_color "gray" "  # This is an external database (${DB_HOST:-}): use your database host's own backup"
+  elif [[ "${2:-}" == "stopped" ]]; then
+    print_color "gray" "  docker start payram && $BUNDLED_DB_DUMP_COMMAND > $out && docker stop payram"
+  else
+    print_color "gray" "  $BUNDLED_DB_DUMP_COMMAND > $out"
   fi
 }
 
@@ -2802,7 +2827,7 @@ validate_upgrade_readiness() {
   
   # Check 7: Database connectivity (if external)
   print_color "yellow" "🗄️  7/7 Checking database connectivity..."
-  if [[ "$DB_HOST" != "localhost" && "$DB_HOST" != "127.0.0.1" ]]; then
+  if ! database_is_bundled; then
     if tcp_check "$DB_HOST" "$DB_PORT" 5; then
       print_color "green" "   ✅ External database is reachable"
       ((checks_passed++))
@@ -3507,7 +3532,7 @@ reset_payram_environment() {
   print_color "gray" "      ~/.payraminfo ~/.payram-core /etc/letsencrypt 2>/dev/null"
   print_color "gray" "  "
   print_color "gray" "  # Database only backup"
-  print_color "gray" "  docker exec -u postgres payram pg_dump -d payram > payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
+  print_database_backup_hint "payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
   echo
   
   print_color "red" "⚠️  This is your FINAL WARNING - ALL DATA WILL BE PERMANENTLY LOST!"
@@ -3946,7 +3971,7 @@ display_firewall_notice() {
 
   # DB context for AI prompt
   local db_context=""
-  if [[ "${DB_HOST:-localhost}" == "localhost" || "${DB_HOST:-}" == "127.0.0.1" ]]; then
+  if database_is_bundled; then
     db_context="containerized PostgreSQL (runs inside Docker)"
   else
     db_context="external PostgreSQL at ${DB_HOST:-unknown}"
@@ -4507,10 +4532,10 @@ check_existing_installation() {
   print_color "gray" "  "
   if [[ "$container_running" == true ]]; then
     print_color "gray" "  # Database backup (while running)"
-    print_color "gray" "  docker exec -u postgres payram pg_dump -d payram > payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
+    print_database_backup_hint "payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
   elif [[ "$container_exists" == true ]]; then
     print_color "gray" "  # Start container temporarily for backup"
-    print_color "gray" "  docker start payram && docker exec -u postgres payram pg_dump -d payram > backup.sql && docker stop payram"
+    print_database_backup_hint backup.sql stopped
   fi
   echo
   
