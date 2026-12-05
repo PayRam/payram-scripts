@@ -822,6 +822,77 @@ test_unknown_image_version_warns() {
   expect_output "Cannot tell which PayRam version payramapp/payram:latest is"
 }
 
+# The old key-named file ~/.payraminfo/aes/<key> is offered for secure removal
+# once the container has stored the key (marker) and the key file holds the
+# same value. Enter means yes; --yes (ASSUME_YES) skips the question. It is
+# never removed when the values differ, the key file is missing or empty, the
+# marker is missing, or nobody answered.
+expect_old_key_file() {
+  if [[ -f "$HOME_DIR/.payraminfo/aes/$1" ]]; then if [[ "$2" == kept ]]; then pass; else fail "the old key file is still there"; fi
+  else if [[ "$2" == removed ]]; then pass; else fail "the old key file was removed"; fi; fi
+}
+test_old_key_file_removal_offer() {
+  new_case old-key-file-removal
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; offer_old_key_file_removal" "\n"
+  expect_rc 0
+  expect_output "still holds the install key"
+  expect_no_output "$KEY"
+  expect_old_key_file "$KEY" removed
+  if [[ -d "$HOME_DIR/.payraminfo/aes" ]]; then fail "the empty aes folder is still there"; else pass; fi
+  expect_key_file "$KEY"
+
+  new_case old-key-file-removal-declined
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; offer_old_key_file_removal" "n\n"
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-no-answer
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-yes-flag
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_no_output "still holds the install key"
+  expect_old_key_file "$KEY" removed
+
+  new_case old-key-file-removal-values-differ
+  add_legacy_aes_file "$KEY"; add_key_file "another-key" marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+  expect_key_file "another-key"
+
+  new_case old-key-file-removal-key-file-missing
+  add_legacy_aes_file "$KEY"; add_marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-key-file-empty
+  add_legacy_aes_file "$KEY"; add_key_file "" marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-no-marker
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY"
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+}
+
+# An update ends with the offer, and --yes is documented.
+test_update_offers_old_key_file_removal_and_yes_flag_is_documented() {
+  new_case update-removal-offer
+  write_config 3.13.0 "$WEB_PORTS"
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  run_setup "ASSUME_YES=true; update_payram_container" "1\n\n" 3.13.1
+  expect_rc 0
+  expect_container "payramapp/payram:3.13.1" running
+  expect_old_key_file "$KEY" removed
+  if bash "$SETUP_SCRIPT" --help | grep -q -- "--yes"; then pass; else fail "--help does not mention --yes"; fi
+}
+
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done

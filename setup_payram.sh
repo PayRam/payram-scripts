@@ -1585,6 +1585,8 @@ test_postgres_connection() {
 # config.env or in ~/.payraminfo/aes/<key>) gets its key file from this script
 # on the first update, so a v3.13 image is never handed the key.
 INSTALL_KEY_FILE_NAME="install.key"
+# --yes: answer the optional questions with their default (yes).
+ASSUME_YES=false
 INSTALL_KEY_MARKER_NAME=".install-key-in-file"
 
 # True once the container has stored the install key itself.
@@ -1602,12 +1604,25 @@ read_key_file() {
   printf '%s' "${line//[[:space:]]/}"
 }
 
+# Echo the key in a pre-v3.13 key file (~/.payraminfo/aes/<key>, one line
+# "AES_KEY=<key>"); nothing when it has none.
+read_old_key_value() {
+  local line="" value=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      AES_KEY=*) value="${line#AES_KEY=}"; break ;;
+    esac
+    line=""
+  done < "$1"
+  printf '%s' "${value//[[:space:]\"\']/}"
+}
+
 # Set AES_KEY from the key sources, in order: keys/install.key (the container
 # reads this file, so it wins), then AES_KEY saved in config.env (already
 # loaded), then the single pre-v3.13 file ~/.payraminfo/aes/<key>. Prints
 # nothing and never prints the key.
 resolve_install_key() {
-  local saved="${AES_KEY:-}" from_file="" f line count=0 only=""
+  local saved="${AES_KEY:-}" from_file="" f count=0 only=""
   from_file="$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")"
 
   if [[ -z "$saved" && -d "$PAYRAM_INFO_DIR/aes" ]]; then
@@ -1618,14 +1633,7 @@ resolve_install_key() {
     done
     # Several files and no way to tell which one PayRam uses: guess nothing.
     if [[ "$count" -eq 1 ]]; then
-      line=""
-      while IFS= read -r line || [[ -n "$line" ]]; do
-        case "$line" in
-          AES_KEY=*) saved="${line#AES_KEY=}"; break ;;
-        esac
-        line=""
-      done < "$only"
-      saved="${saved//[[:space:]\"\']/}"
+      saved="$(read_old_key_value "$only")"
     fi
   fi
 
@@ -1714,6 +1722,73 @@ image_predates_key_file() {
 install_key_env_needed() {
   [[ -n "${AES_KEY:-}" ]] || return 1
   image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+}
+
+# Overwrite FILE and remove it (shred where it exists, else one pass of random
+# bytes). Best effort: on a journaling or copy-on-write filesystem old blocks
+# can survive, which is why the key file is the only place the key is kept.
+shred_file() {
+  local file="$1" size
+  if command -v shred >/dev/null 2>&1 && shred -u "$file" 2>/dev/null; then
+    return 0
+  fi
+  size="$(wc -c < "$file" | tr -d '[:space:]')"
+  if [[ -n "$size" && "$size" -gt 0 ]]; then
+    dd if=/dev/urandom of="$file" bs=1 count="$size" conv=notrunc 2>/dev/null || true
+  fi
+  rm -f "$file"
+}
+
+# Offer to remove the pre-v3.13 key files ~/.payraminfo/aes/<key>, which hold
+# the key in a second place and are named after it. Only when it is safe:
+# keys/install.key is not empty, the container has stored the key itself (the
+# marker exists), and the old file holds the same value. A file with another
+# value is never touched. Enter means yes, ASSUME_YES (--yes) skips the
+# question, no answer at all (no terminal) keeps the file. The file names are
+# keys and are never printed.
+offer_old_key_file_removal() {
+  local dir="$PAYRAM_INFO_DIR/aes" current f answer
+  local matching=() others=0
+  [[ -d "$dir" ]] || return 0
+  current="$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")"
+  [[ -n "$current" ]] || return 0
+  for f in "$dir"/*; do
+    [[ -f "$f" ]] || continue
+    if [[ "$(read_old_key_value "$f")" == "$current" ]]; then
+      matching+=("$f")
+    else
+      others=$((others + 1))
+    fi
+  done
+  if [[ "$others" -gt 0 ]]; then
+    log "WARN" "$others other file(s) in $dir hold a different key and are left alone"
+  fi
+  [[ ${#matching[@]} -gt 0 ]] || return 0
+  if ! install_key_persisted_by_core; then
+    log "INFO" "The old key file in $dir will be offered for removal after PayRam has stored the key itself (next update)"
+    return 0
+  fi
+
+  if [[ "$ASSUME_YES" == true ]]; then
+    answer="y"
+  else
+    echo
+    print_color "yellow" "🔑 $dir still holds the install key in a file named after it."
+    print_color "gray" "   PayRam now reads it from $PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME, so the old copy can be removed."
+    if ! read -e -p "   Remove it securely? [Y/n]: " answer; then
+      log "INFO" "No answer; the old key file is kept"
+      return 0
+    fi
+  fi
+  if [[ -n "$answer" && ! "$answer" =~ ^[Yy]$ ]]; then
+    log "INFO" "The old key file is kept"
+    return 0
+  fi
+  for f in "${matching[@]}"; do
+    shred_file "$f"
+  done
+  rmdir "$dir" 2>/dev/null || true
+  log "SUCCESS" "Removed the old key file; the key is only in $PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME"
 }
 
 # Install key generation for hot wallet encryption
@@ -2811,6 +2886,8 @@ deploy_payram_container_update() {
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
+
+    offer_old_key_file_removal
 
     if [[ "$is_same_version" != true ]]; then
       log "INFO" "Cleaning up old PayRam images..."
@@ -4096,6 +4173,8 @@ OPTIONS:
     --mainnet               Set up mainnet environment (PRODUCTION mode, use with caution!)
     --tag=<tag>             Specify Docker image tag (required with --update)
     --debug                 Enable debug logging
+    -y, --yes               Answer the optional questions with their default (yes), e.g. removing
+                            the old key file ~/.payraminfo/aes/<key> after a v3.13 update
     -h, --help              Show this help message
 
 OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on updates):
@@ -4349,6 +4428,10 @@ main() {
         ;;
       --debug)
         DEBUG=1
+        shift
+        ;;
+      -y|--yes)
+        ASSUME_YES=true
         shift
         ;;
       *)
