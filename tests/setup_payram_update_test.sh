@@ -600,9 +600,10 @@ test_new_install_writes_key_file_and_no_aes_env() {
 }
 
 # An existing install keeps its key in config.env and in ~/.payraminfo/aes/<key>.
-# The first v3.13 update saves it to keys/install.key, leaves the old file in
-# place, and hands the key to the container once (by name, not on the command
-# line) so startup can store it. config.env keeps it until the container has.
+# The first v3.13 update saves it to keys/install.key and leaves the old file
+# in place. Core adopts a key file that is already there, so a v3.13 image is
+# never handed the key: it must not end up in `docker inspect`. config.env
+# stops carrying it as soon as the key file exists.
 test_existing_install_migrates_old_key_file() {
   new_case migrate-old-key-file
   write_config 3.12.0 "$WEB_PORTS"
@@ -616,10 +617,10 @@ test_existing_install_migrates_old_key_file() {
   expect_key_file "$KEY"
   expect_key_file_mode 400
   if [[ "$(cat "$HOME_DIR/.payraminfo/aes/$KEY")" == "AES_KEY=$KEY" ]]; then pass; else fail "the old key file was changed"; fi
-  expect_called "^docker run .* -e AES_KEY( |$)"
-  expect_container_env AES_KEY "$KEY"
+  expect_not_called "AES_KEY"
+  expect_no_container_env AES_KEY
   expect_no_secret_in_calls "$KEY"
-  expect_config AES_KEY "$KEY"
+  expect_config AES_KEY ""
 }
 
 # Once the container has stored the key (the marker exists), it is not passed
@@ -652,7 +653,7 @@ test_key_recovered_from_old_key_file_when_config_lacks_it() {
   run_update "1\n\n" 3.13.0
   expect_rc 0
   expect_key_file "$KEY"
-  expect_container_env AES_KEY "$KEY"
+  expect_no_container_env AES_KEY
   expect_no_output "Generating secure AES-256"
 }
 

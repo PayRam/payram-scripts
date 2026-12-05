@@ -244,8 +244,9 @@ sudo tar -czf payram-keys-backup.tar.gz -C ~/.payram-core keys
 ```
 
 Installs from before v3.13 are migrated by the next `--update`: the key is
-written to `keys/install.key` and handed to the container once so it can store
-it itself. The old `~/.payraminfo/aes/<key>` file is left in place.
+written to `keys/install.key`, which the v3.13 container adopts; it is never
+passed in the container's environment. The old `~/.payraminfo/aes/<key>` file
+is offered for secure removal once PayRam has started on the key file.
 
 ### ⚙️ Optional container settings
 

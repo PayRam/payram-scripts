@@ -1580,15 +1580,12 @@ test_postgres_connection() {
 # in a file named after it. The keys folder is part of the data directory
 # and MUST be backed up together with the database.
 #
-# After the container has stored the key it writes the empty marker file
-# keys/.install-key-in-file. Until then an existing install (key saved in
-# config.env or in ~/.payraminfo/aes/<key>) hands the key to the container
-# through its environment once, so startup can store it.
+# The container adopts a key file that is already there and writes the empty
+# marker keys/.install-key-in-file. An install made before v3.13 (key in
+# config.env or in ~/.payraminfo/aes/<key>) gets its key file from this script
+# on the first update, so a v3.13 image is never handed the key.
 INSTALL_KEY_FILE_NAME="install.key"
 INSTALL_KEY_MARKER_NAME=".install-key-in-file"
-# True when the key was found in config.env or in the pre-v3.13
-# ~/.payraminfo/aes/ file, i.e. this is an install that predates the key file.
-INSTALL_KEY_FROM_SAVED_STATE=false
 
 # True once the container has stored the install key itself.
 install_key_persisted_by_core() {
@@ -1607,8 +1604,8 @@ read_key_file() {
 
 # Set AES_KEY from the key sources, in order: keys/install.key (the container
 # reads this file, so it wins), then AES_KEY saved in config.env (already
-# loaded), then the single pre-v3.13 file ~/.payraminfo/aes/<key>. Sets
-# INSTALL_KEY_FROM_SAVED_STATE. Prints nothing and never prints the key.
+# loaded), then the single pre-v3.13 file ~/.payraminfo/aes/<key>. Prints
+# nothing and never prints the key.
 resolve_install_key() {
   local saved="${AES_KEY:-}" from_file="" f line count=0 only=""
   from_file="$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")"
@@ -1632,8 +1629,6 @@ resolve_install_key() {
     fi
   fi
 
-  INSTALL_KEY_FROM_SAVED_STATE=false
-  [[ -n "$saved" ]] && INSTALL_KEY_FROM_SAVED_STATE=true
   if [[ -n "$from_file" ]]; then
     if [[ -n "$saved" && "$saved" != "$from_file" ]]; then
       log "WARN" "The saved install key differs from $PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME; using the key file, which is the one PayRam reads"
@@ -1713,20 +1708,12 @@ image_predates_key_file() {
 }
 
 # True when the container must be handed AES_KEY through its environment:
-# an image older than v3.13 (it reads only the environment), or an install
-# that predates the key file, until the v3.13 container has stored the key.
+# only an image older than v3.13, which reads nothing else. A v3.13 image
+# reads keys/install.key (persisted before the container starts), so it is
+# never handed the key: the key would stay in `docker inspect`.
 install_key_env_needed() {
   [[ -n "${AES_KEY:-}" ]] || return 1
-  image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" && return 0
-  [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && ! install_key_persisted_by_core
-}
-
-# After a successful start: once the container has stored the key, save the
-# configuration again so config.env stops carrying it.
-finish_install_key_handoff() {
-  if [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && install_key_persisted_by_core; then
-    save_configuration
-  fi
+  image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
 }
 
 # Install key generation for hot wallet encryption
@@ -1760,7 +1747,6 @@ generate_aes_key() {
   
   log "INFO" "Generating secure AES-256 encryption key for hot wallet protection..."
   AES_KEY=$(openssl rand -hex 32)
-  INSTALL_KEY_FROM_SAVED_STATE=false
 
   # The container reads the key from keys/install.key in the data directory.
   persist_install_key || return 1
@@ -1899,10 +1885,11 @@ save_configuration() {
   # Write configuration with restrictive permissions.
   # RETAINED_PORTS uses ${VAR-default}, not ${VAR:-default}: an empty value
   # set by build_publish_args is a decision to publish nothing and is kept.
-  # The install key stays in config.env only while the container has not yet
-  # stored it in keys/install.key; from then on config.env no longer carries it.
+  # config.env stops carrying the install key once keys/install.key holds it
+  # (every start saves it there first). Until then, e.g. on the first save of
+  # an update, the key stays so nothing is lost if the run stops half-way.
   local saved_install_key=""
-  if [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && ! install_key_persisted_by_core; then
+  if [[ ! -s "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME" ]]; then
     saved_install_key="${AES_KEY:-}"
   fi
   umask 077
@@ -1914,7 +1901,7 @@ save_configuration() {
 IMAGE_TAG="${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
 NETWORK_TYPE="${NETWORK_TYPE:-mainnet}"
 SERVER="${SERVER:-PRODUCTION}"
-# Install key: kept here only until PayRam has stored it in
+# Install key: kept here only until it is saved in
 # $PAYRAM_CORE_DIR/keys/install.key (the keys folder; back it up).
 AES_KEY="$saved_install_key"
 
@@ -2346,8 +2333,7 @@ run_payram_container() {
   # value in docker's environment, so they never appear in `ps` (the database
   # password of an external database is one of them). AES_KEY is
   # handed over only when install_key_env_needed says so (an image older
-  # than v3.13, or the first start of v3.13 on an install that predates the
-  # key file); a new install never passes it.
+  # than v3.13); a v3.13 image reads keys/install.key and is never given it.
   local env_args=() name
   if install_key_env_needed; then
     env_args+=(-e AES_KEY)
@@ -2462,7 +2448,6 @@ deploy_payram_container() {
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
-    finish_install_key_handoff
     
     return 0
   else
@@ -2826,7 +2811,6 @@ deploy_payram_container_update() {
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
-    finish_install_key_handoff
 
     if [[ "$is_same_version" != true ]]; then
       log "INFO" "Cleaning up old PayRam images..."
@@ -4128,8 +4112,8 @@ THE INSTALL KEY:
     environment. Back up the whole keys folder together with the database:
     without the key, the hot wallet cannot be recovered.
       sudo tar -czf payram-keys-backup.tar.gz -C ~/.payram-core keys
-    Installs from before v3.13 are migrated on the next --update; the old
-    ~/.payraminfo/aes/<key> file is left in place and no new ones are created.
+    Installs from before v3.13 are migrated on the next --update; no new
+    ~/.payraminfo/aes/<key> files are created.
 
 
 REMOTE COMMANDS:
