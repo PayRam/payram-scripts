@@ -1704,15 +1704,27 @@ payram_image_version() {
 # its environment). When the version cannot be told the image is treated as old
 # and handed the key, so it still starts, and the merchant is told.
 image_predates_key_file() {
-  local ref="$1" version major minor
+  local ref="$1" version
   version="$(payram_image_version "$ref")"
   if [[ -z "$version" ]]; then
     log "WARN" "Cannot tell which PayRam version $ref is (no version label, no numeric tag); treating it as older than 3.13, so the install key is passed through the container environment"
     return 0
   fi
-  major="${version%%.*}"
-  minor="${version#*.}"; minor="${minor%%.*}"
+  version_predates_v313 "$version"
+}
+
+# True when the x.y.z version is older than 3.13.0.
+version_predates_v313() {
+  local major="${1%%.*}" minor
+  minor="${1#*.}"; minor="${minor%%.*}"
   (( major < 3 || (major == 3 && minor < 13) ))
+}
+
+# True when image REF is known to be v3.13 or newer (silent when it cannot be told).
+image_is_v313_or_newer() {
+  local version
+  version="$(payram_image_version "$1")"
+  [[ -n "$version" ]] && ! version_predates_v313 "$version"
 }
 
 # True when the container must be handed AES_KEY through its environment:
@@ -1934,9 +1946,11 @@ resolve_passthrough_env() {
     invoked="INVOKED_$name"
     if [[ -n "${!invoked:-}" ]]; then
       printf -v "$name" '%s' "${!invoked}"
-    elif [[ -z "${!name+x}" ]]; then
+    elif [[ -z "${!name+x}" || ( "$name" == PAYRAM_API_LISTEN && -z "${!name}" ) ]]; then
       # Not in this run's environment and no line in config.env: an install
       # that predates the setting keeps what its container already runs with.
+      # (An empty PAYRAM_API_LISTEN means "not decided", so it is read from the
+      # container too; to opt out of the carry set it to 127.0.0.1.)
       printf -v "$name" '%s' "$(detect_container_env_value "$name")"
     fi
     value="${!name:-}"
@@ -2140,6 +2154,40 @@ publishes_database_port() {
     is_database_mapping "$token" && return 0
   done < <(detect_container_published_ports)
   return 1
+}
+
+# The API's port inside the container. From v3.13 the API listens on
+# 127.0.0.1 unless PAYRAM_API_LISTEN says otherwise; a published 8080 then
+# reaches nothing.
+API_CONTAINER_PORT="8080"
+API_LISTEN_CARRIED=false
+
+# True when RETAINED_PORTS or the existing container publishes the API port.
+publishes_api_port() {
+  local token
+  for token in ${RETAINED_PORTS:-}; do
+    [[ "${token##*:}" == "$API_CONTAINER_PORT" || "${token##*:}" == "$API_CONTAINER_PORT/tcp" ]] && return 0
+  done
+  while IFS= read -r token; do
+    [[ "${token##*:}" == "$API_CONTAINER_PORT" ]] && return 0
+  done < <(detect_container_published_ports)
+  return 1
+}
+
+# An install that publishes 8080 keeps answering there on v3.13 or newer: carry
+# PAYRAM_API_LISTEN=0.0.0.0 for it (with a notice) unless a value is set. A new
+# install publishes no 8080 and keeps the loopback default. Call it once the
+# target image is known (and, for a label, local); it does nothing for an older
+# or unknown image, and saving config.env keeps the value from then on.
+carry_api_listen_for_published_api() {
+  [[ -z "${PAYRAM_API_LISTEN:-}" ]] || return 0
+  image_is_v313_or_newer "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" || return 0
+  publishes_api_port || return 0
+  PAYRAM_API_LISTEN="0.0.0.0"
+  if [[ "$API_LISTEN_CARRIED" != true ]]; then
+    API_LISTEN_CARRIED=true
+    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.13 otherwise answers on 127.0.0.1 only). To close it, drop 8080 from RETAINED_PORTS in $PAYRAM_INFO_DIR/config.env and set PAYRAM_API_LISTEN=127.0.0.1."
+  fi
 }
 
 # Decide the install-time host port mapping based on where TLS terminates.
@@ -2785,6 +2833,8 @@ update_payram_container() {
     esac
   done
   
+  carry_api_listen_for_published_api
+
   # Show final configuration
   log "INFO" "Final Update Configuration:"
   log "INFO" "  Image: payramapp/payram:$IMAGE_TAG"
@@ -2853,6 +2903,7 @@ deploy_payram_container_update() {
     return 1
   fi
 
+  carry_api_listen_for_published_api
   if install_key_persisted_by_core && image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"; then
     log "WARN" "This install already runs v3.13 or newer, and ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} is older. v3.13 re-seals stored values and changes the database login; going back needs 'docker exec payram payram prepare-rollback' first (the dashboard updater runs it). This script does not."
   fi
@@ -2911,6 +2962,7 @@ reconfigure_container() {
 
   # Save the install key to keys/install.key before anything is stopped.
   persist_install_key || return 1
+  carry_api_listen_for_published_api
 
   # Retain the existing container's published ports across the recreate
   # (must run before the docker rm below).

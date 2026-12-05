@@ -78,6 +78,7 @@ Built around a **single OS-detection function** (`detect_system_info`) whose out
 - `run_payram_container` passes `-e AES_KEY` (by name; the value is exported only for that one `docker run`, never on the command line) only when `install_key_env_needed`: the target image is older than 3.13. A v3.13 image reads `keys/install.key`, which is written before the container starts, so it is never handed the key (it would stay in `docker inspect`). config.env carries `AES_KEY` only until `install.key` exists.
 - One version rule (`payram_image_version`): the image's `org.opencontainers.image.version` label first (arm64 images add `-arm64`), then a numeric tag. Unknown = treated as older than 3.13, with a warning.
 - `PAYRAM_API_LISTEN`, `PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS`, `PAYRAM_GEO_LOOKUP_URL` (`PASSTHROUGH_ENV_VARS`): run environment → config.env → the existing container's environment; validated by character set (config.env is sourced as root); a changed value makes a same-version update recreate instead of restart.
+- `carry_api_listen_for_published_api`: an existing install that publishes 8080, updating to a v3.13+ image with no `PAYRAM_API_LISTEN` set, gets `0.0.0.0` (v3.13 binds loopback, so its published 8080 would go dead); new installs keep loopback. Opt out with `PAYRAM_API_LISTEN=127.0.0.1`.
 - Tests: `tests/setup_payram_update_test.sh` pins all of this; `tests/fake-bin/docker` records the container environment.
 
 ### `setup_payram_agents.sh` — headless operator

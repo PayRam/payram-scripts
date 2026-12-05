@@ -596,6 +596,7 @@ test_new_install_writes_key_file_and_no_aes_env() {
   expect_ports "80:80 443:443"
   expect_not_called "--publish [^ ]*8080"
   expect_not_called "--publish [^ ]*5432"
+  expect_no_container_env PAYRAM_API_LISTEN
   expect_no_output "quantum"
 }
 
@@ -721,9 +722,9 @@ test_optional_settings_reach_the_container_and_survive_updates() {
   expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
   # Settings left out stay out: a new install gets PayRam's defaults.
   new_case optional-settings-unset
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.13.0 "80:80 443:443"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"
+  add_container "$V313" "80:80 443:443"
   add_image "$V313"
   run_update "2\n\n" 3.13.0
   expect_rc 0
@@ -891,6 +892,71 @@ test_update_offers_old_key_file_removal_and_yes_flag_is_documented() {
   expect_container "payramapp/payram:3.13.1" running
   expect_old_key_file "$KEY" removed
   if bash "$SETUP_SCRIPT" --help | grep -q -- "--yes"; then pass; else fail "--help does not mention --yes"; fi
+}
+
+# v3.13 binds the API to 127.0.0.1 unless PAYRAM_API_LISTEN says otherwise. An
+# install whose container publishes 8080 would stop answering there (and the
+# update would be judged failed), so it keeps PAYRAM_API_LISTEN=0.0.0.0 with a
+# notice. Only a target image of v3.13 or newer is affected; a new install, an
+# install that publishes no 8080, an explicit setting and an older target are
+# left alone.
+test_api_listen_is_carried_for_installs_that_publish_8080() {
+  new_case api-listen-carried
+  write_config 3.12.0 "$WEB_PORTS"
+  add_key_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$V313" running
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_config PAYRAM_API_LISTEN 0.0.0.0
+  expect_output "publishes port 8080"
+  # The next update keeps it without the notice being needed again.
+  run_update "1\n\n" 3.13.1
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  new_case api-listen-not-carried-without-8080
+  write_config 3.12.0 "80:80 443:443"
+  add_container "$V312" "80:80 443:443"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_output "publishes port 8080"
+
+  new_case api-listen-not-carried-to-an-older-image
+  write_config 3.11.0 "$WEB_PORTS"
+  add_container "payramapp/payram:3.11.0" "$WEB_PORTS"; add_image "payramapp/payram:3.11.0"
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+
+  new_case api-listen-explicit-setting-wins
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN 127.0.0.1
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 127.0.0.1
+  expect_no_output "publishes port 8080"
+
+  # A restart of a v3.13 container that lost the setting (a dashboard update
+  # recreated it) is turned into a recreate that restores it.
+  new_case api-listen-restored-on-a-v313-container
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  # The version of a "latest" image comes from its label.
+  new_case api-listen-latest-by-label
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.13.0
+  run_update "1\n\n" latest
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
