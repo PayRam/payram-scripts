@@ -939,15 +939,37 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   expect_container_env PAYRAM_API_LISTEN 127.0.0.1
   expect_no_output "publishes port 8080"
 
-  # A restart of a v3.13 container that lost the setting (a dashboard update
-  # recreated it) is turned into a recreate that restores it.
-  new_case api-listen-restored-on-a-v313-container
+  # An install already on v3.13 or newer is never changed: one that closed 8080
+  # (or whose container lost the setting) is not reopened by a later update.
+  new_case api-listen-already-on-v313-is-never-changed
   write_config 3.13.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
   run_update "2\n\n" 3.13.0
   expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_output "publishes port 8080"
+
+  # An empty setting counts as unset (config.env keeps the line, empty).
+  new_case api-listen-empty-counts-as-unset
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN ""
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  # A non-empty setting of any value wins.
+  new_case api-listen-other-value-wins
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN "10.0.0.5"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 10.0.0.5
 
   # The version of a "latest" image comes from its label.
   new_case api-listen-latest-by-label
@@ -976,13 +998,43 @@ test_api_listen_is_carried_for_the_fallback_port_set() {
   expect_output "publishes port 8080"
   expect_output "API port open"
 
-  new_case api-listen-reconfigure
+  # The SSL wizard's recreate keeps what the install already carries and adds nothing.
+  new_case api-listen-reconfigure-keeps-the-saved-value
   write_config 3.13.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN 0.0.0.0
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
   run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  new_case api-listen-reconfigure-adds-nothing
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+}
+
+# The carry rule, one for the script and the updater: PAYRAM_API_LISTEN=0.0.0.0
+# only when the OLD image is below 3.13, the NEW one is 3.13 or newer (label,
+# then tag), the old container published 8080, and the setting is empty.
+test_api_listen_carry_rule_table() {
+  new_case api-listen-old-unknown-version
+  write_config main "$WEB_PORTS"
+  add_container "payramapp/payram:main" "$WEB_PORTS"; add_image "payramapp/payram:main"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+
+  new_case api-listen-old-below-new-latest-label-old
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.12.1
+  run_update "1\n\n" latest
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
 }
 
 # The bundled database accepts only a password login (scram) over TCP and

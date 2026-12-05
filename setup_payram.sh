@@ -2272,19 +2272,40 @@ publishes_api_port() {
   return 1
 }
 
-# An install that publishes 8080 keeps answering there on v3.13 or newer: carry
-# PAYRAM_API_LISTEN=0.0.0.0 for it (with a notice) unless a value is set. A new
-# install publishes no 8080 and keeps the loopback default. Call it once the
-# target image is known (and, for a label, local); it does nothing for an older
-# or unknown image, and saving config.env keeps the value from then on.
+# The version the existing install ran BEFORE this update chose a target
+# (x.y.z, or empty when it cannot be told). Set by remember_previous_image_version.
+PREVIOUS_IMAGE_VERSION=""
+
+# Record what the install runs now: the existing container's image (label first,
+# then a numeric tag), else the version config.env recorded. Call it once
+# sync_image_tag_from_container has made IMAGE_TAG current and before the target
+# is chosen, and before a download can move a tag such as latest.
+remember_previous_image_version() {
+  local ref
+  ref="$(detect_container_image)"
+  [[ -n "$ref" ]] || ref="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+  PREVIOUS_IMAGE_VERSION="$(payram_image_version "$ref")"
+}
+
+# The one rule for the API's listen address, the same in payram-updater: v3.13
+# answers on 127.0.0.1 only unless PAYRAM_API_LISTEN says otherwise, so an install
+# that publishes 8080 would go dead when it moves to v3.13. It keeps working:
+# PAYRAM_API_LISTEN=0.0.0.0 is set (with a notice) if and only if the OLD image is
+# below 3.13, the NEW image is 3.13 or newer (label, then tag), the container to
+# be created publishes 8080, and PAYRAM_API_LISTEN is empty. An install already
+# on 3.13 or newer is never changed (one that closed 8080 stays closed), and a
+# new install publishes no 8080 and keeps the loopback default. Call it once the
+# target image is known (and, for a label, local); saving config.env keeps the
+# value from then on.
 carry_api_listen_for_published_api() {
   [[ -z "${PAYRAM_API_LISTEN:-}" ]] || return 0
+  [[ -n "$PREVIOUS_IMAGE_VERSION" ]] && version_predates_v313 "$PREVIOUS_IMAGE_VERSION" || return 0
   image_is_v313_or_newer "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" || return 0
   publishes_api_port || return 0
   PAYRAM_API_LISTEN="0.0.0.0"
   if [[ "$API_LISTEN_CARRIED" != true ]]; then
     API_LISTEN_CARRIED=true
-    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.13 otherwise answers on 127.0.0.1 only). To close it, drop 8080 from RETAINED_PORTS in $PAYRAM_INFO_DIR/config.env and set PAYRAM_API_LISTEN=127.0.0.1. The dashboard's security card shows 'API port open' for this, with the same instructions to close it."
+    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.13 otherwise answers on 127.0.0.1 only). To close it: drop the 8080 mapping or set PAYRAM_API_LISTEN=127.0.0.1 in $PAYRAM_INFO_DIR/config.env (this script keeps every port the running container publishes, so the setting is the way to close it here). The dashboard's security card shows 'API port open' for this, with the same instructions to close it."
   fi
 }
 
@@ -2900,6 +2921,7 @@ update_payram_container() {
   # "Current" is the version the container runs, not the one config.env
   # last recorded (dashboard updates never write config.env).
   sync_image_tag_from_container
+  remember_previous_image_version
 
   local current_tag="$IMAGE_TAG"
   local target_tag="${NEW_IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
@@ -3091,10 +3113,8 @@ reconfigure_container() {
   persist_install_key || return 1
 
   # Retain the existing container's published ports across the recreate
-  # (must run before the docker rm below), then decide the API listen address
-  # from the ports that will really be published.
+  # (must run before the docker rm below).
   build_publish_args
-  carry_api_listen_for_published_api
 
   print_color "yellow" "⏹️  Stopping PayRam container..."
   docker stop payram 2>/dev/null || true

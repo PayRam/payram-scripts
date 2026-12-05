@@ -255,7 +255,7 @@ kept on every update (plain `sudo` drops the environment, so pass them with `env
 
 | Variable | Purpose |
 |----------|---------|
-| `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.13); `0.0.0.0` restores the earlier all-interfaces behaviour. An existing install that publishes port 8080 keeps `0.0.0.0` automatically (a notice says so); set `127.0.0.1` to close it |
+| `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.13); `0.0.0.0` restores the earlier all-interfaces behaviour. An install that publishes port 8080 and moves from before v3.13 to v3.13 or newer keeps `0.0.0.0` automatically (a notice says so); an install already on v3.13 is never changed. Set `127.0.0.1` (or drop the 8080 mapping) to close it |
 | `PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS` | Allow webhooks to private addresses |
 | `PAYRAM_GEO_LOOKUP_URL` | IP lookup service URL |
 
