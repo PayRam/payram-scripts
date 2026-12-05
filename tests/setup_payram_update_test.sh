@@ -1151,6 +1151,48 @@ test_downgrade_prepared_container_is_never_started_again() {
   expect_called '^docker start payram'
 }
 
+# --- the generated install key ----------------------------------------------------
+# A new key must be exactly what `openssl rand -hex 32` gives (64 hex characters).
+# Anything else (a broken or missing openssl) stops the install before a key file
+# is written. persist_install_key also refuses a value that would not round-trip
+# as one line; keys migrated from an older install keep any other format.
+
+# run_in_case_home CODE KEYSTROKES: run_setup with the key folder inside the
+# case's own home (load_configuration does the same), never the real one. $ORIGINAL_HOME is the case home.
+run_in_case_home() { run_setup "PAYRAM_CORE_DIR=\"\$ORIGINAL_HOME/.payram-core\"; $1" "$2"; }
+
+test_generated_key_is_64_hex() {
+  new_case generated-key-ok
+  run_in_case_home 'AES_KEY=""; generate_aes_key' "\n"
+  expect_rc 0
+  local key
+  key="$(cat "$(keys_dir)/install.key" 2>/dev/null)"
+  if [[ "$key" =~ ^[0-9a-f]{64}$ ]]; then pass; else fail "install.key is not 64 hex characters: ${#key} characters"; fi
+  expect_key_file_mode 400
+
+  local bad
+  for bad in "short" "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF" "$KEY-extra" "$(printf '%s\n%s' "$KEY" more)"; do
+    new_case generated-key-bad
+    BAD_KEY="$bad" run_in_case_home 'AES_KEY=""; openssl() { printf "%s" "$BAD_KEY"; }; generate_aes_key' "\n"
+    if [[ "$RC" != 0 ]]; then pass; else fail "generate_aes_key accepted '$bad'"; fi
+    if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file was written for '$bad'"; else pass; fi
+  done
+
+  new_case generated-key-openssl-missing
+  run_in_case_home 'AES_KEY=""; openssl() { return 127; }; generate_aes_key' "\n"
+  if [[ "$RC" != 0 ]]; then pass; else fail "generate_aes_key went on without openssl"; fi
+  if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file was written without openssl"; else pass; fi
+}
+
+test_persist_install_key_refuses_a_value_that_is_not_one_line() {
+  new_case persist-bad-key
+  run_in_case_home 'AES_KEY="$(printf "two\nlines")"; persist_install_key' ""
+  if [[ "$RC" != 0 ]]; then pass; else fail "a two-line key was written"; fi
+  run_in_case_home 'AES_KEY="has space"; persist_install_key' ""
+  if [[ "$RC" != 0 ]]; then pass; else fail "a key with a space was written"; fi
+  if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file exists"; else pass; fi
+}
+
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done

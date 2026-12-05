@@ -1662,6 +1662,12 @@ persist_install_key() {
     return 1
   fi
   [[ -s "$file" ]] && return 0
+  # One line of visible characters, so the file reads back as the same value.
+  # (A key migrated from an older install may have any such format.)
+  if [[ ! "$AES_KEY" =~ ^[[:graph:]]+$ ]]; then
+    log "ERROR" "The install key is not a single line of visible characters; not writing $file"
+    return 1
+  fi
   if ! (
     umask 077
     mkdir -p "$dir" || exit 1
@@ -1892,7 +1898,14 @@ generate_aes_key() {
   print_color "blue" "🔐 Forging your AES-256 encryption key..."
   
   log "INFO" "Generating secure AES-256 encryption key for hot wallet protection..."
-  AES_KEY=$(openssl rand -hex 32)
+  AES_KEY="$(openssl rand -hex 32 2>/dev/null)" || AES_KEY=""
+  # Exactly what `openssl rand -hex 32` gives: 64 lowercase hex characters. A
+  # broken or missing openssl must stop the install, not write a weak key.
+  if [[ ! "$AES_KEY" =~ ^[0-9a-f]{64}$ ]]; then
+    AES_KEY=""
+    log "ERROR" "Could not generate the install key: openssl did not return 64 hex characters. Check that openssl works (openssl rand -hex 32) and run this script again."
+    return 1
+  fi
 
   # The container reads the key from keys/install.key in the data directory.
   persist_install_key || return 1
@@ -2574,7 +2587,7 @@ deploy_payram_container() {
   
   # Generate AES key if not exists
   if [[ -z "$AES_KEY" ]]; then
-    generate_aes_key
+    generate_aes_key || return 1
   fi
   
   # Validate Docker tag
@@ -2956,7 +2969,7 @@ deploy_payram_container_update() {
 
   # Generate AES key if not exists
   if [[ -z "$AES_KEY" ]]; then
-    generate_aes_key
+    generate_aes_key || return 1
   fi
   # An install made before v3.13 keeps its key in config.env or in
   # ~/.payraminfo/aes/: save it to keys/install.key now, before anything is
@@ -4680,7 +4693,7 @@ main() {
 
   # Step 5: Generate hot wallet encryption key
   show_progress 9 10 "Setting up hot wallet encryption (AES-256)"
-  generate_aes_key
+  generate_aes_key || return 1
   
   # Step 6: Configuration summary
   echo
