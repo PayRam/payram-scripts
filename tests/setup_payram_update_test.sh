@@ -959,6 +959,37 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
 }
 
+# The bundled database accepts only a password login (scram) over TCP and
+# `postgres` over the local socket (peer), so a dump needs
+# `docker exec -u postgres payram pg_dump -d payram`. The hints say so
+# everywhere; none still shows `pg_dump -U payram`, which asks for a password.
+test_backup_hints_use_the_peer_login() {
+  new_case backup-hints
+  if grep -n "pg_dump -U" "$SETUP_SCRIPT" > "$CASE_DIR/old-hints"; then
+    fail "an old pg_dump hint is left: $(head -1 "$CASE_DIR/old-hints" | cut -c1-120)"
+  else
+    pass
+  fi
+  if [[ "$(grep -c 'docker exec -u postgres payram pg_dump -d payram' "$SETUP_SCRIPT")" -ge 4 ]]; then pass; else fail "fewer than 4 peer-login pg_dump hints"; fi
+  if grep -q "payram/payram123" "$SETUP_SCRIPT"; then fail "the script still presents payram/payram123 as the database login"; else pass; fi
+}
+
+# core uses the keys folder's db.password for the bundled database but falls back
+# to POSTGRES_PASSWORD when that file cannot be made (root-fallback mode, macOS
+# bind mounts), where the login keeps its first password: it is still passed,
+# and only ever by name.
+test_database_password_is_passed_by_name() {
+  new_case database-password
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_called "^docker run .* -e POSTGRES_PASSWORD( |$)"
+  expect_container_env POSTGRES_PASSWORD test-db-password
+  expect_not_called "test-db-password"
+}
+
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done

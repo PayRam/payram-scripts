@@ -1033,7 +1033,8 @@ configure_internal_database() {
   print_color "gray" "  • Data stored in: $PAYRAM_HOME/.payram-core/db/postgres/"
   print_color "gray" "  • Initial size: ~500MB, grows with transaction volume"
   print_color "gray" "  • Logs stored in: $PAYRAM_HOME/.payram-core/log/"
-  print_color "gray" "  • Default credentials: payram/payram123"
+  print_color "gray" "  • The database login is created and managed by PayRam inside the container"
+  print_color "gray" "    (v3.13 and newer: a random password in the keys folder)"
   print_color "gray" "  • Container name: payram (includes database)"
   echo
   
@@ -1053,7 +1054,7 @@ configure_internal_database() {
   
   print_color "blue" "💾 Complete Backup Strategy:"
   print_color "gray" "  # 1. Database backup"
-  print_color "gray" "  docker exec payram pg_dump -U payram payram > backup.sql"
+  print_color "gray" "  docker exec -u postgres payram pg_dump -d payram > backup.sql"
   print_color "gray" "  # 2. Keys folder backup (CRITICAL: holds the install key)"
   print_color "gray" "  sudo tar -czf payram-keys-backup.tar.gz -C $PAYRAM_CORE_DIR keys"
   print_color "gray" "  # 3. Configuration backup"
@@ -2133,7 +2134,7 @@ LEGACY_FALLBACK_PORTS=("80:80" "443:443" "8080:8080" "8443:8443")
 # 28 May 2026 published it on every interface, and the bundled database
 # accepted the shared default password from anywhere, so the payments
 # database was open to the internet. Nothing outside the container needs
-# it (backups use `docker exec payram pg_dump`), and images released before
+# it (backups use `docker exec -u postgres payram pg_dump -d payram`), and images released before
 # the bundled database was limited to localhost still accept that password
 # from anywhere, so updates drop any mapping to it instead of carrying it
 # forward.
@@ -2476,6 +2477,11 @@ run_payram_container() {
       if [[ -n "${!name:-}" ]]; then export "$name"; fi
     done
     if install_key_env_needed; then export AES_KEY; fi
+    # The bundled database's login password is made inside the container (the
+    # keys folder's db.password) and core reads that first. POSTGRES_PASSWORD is
+    # still passed: core falls back to it when the keys folder cannot be made
+    # (root-fallback mode, e.g. a macOS bind mount), where the login keeps
+    # payram123, and an external database needs it. Images older than 3.13 need it too.
     export POSTGRES_PASSWORD="$DB_PASSWORD"
     docker run -d \
       --name payram \
@@ -3406,7 +3412,7 @@ reset_payram_environment() {
   print_color "gray" "      ~/.payraminfo ~/.payram-core /etc/letsencrypt 2>/dev/null"
   print_color "gray" "  "
   print_color "gray" "  # Database only backup"
-  print_color "gray" "  docker exec payram pg_dump -U payram payram > payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
+  print_color "gray" "  docker exec -u postgres payram pg_dump -d payram > payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
   echo
   
   print_color "red" "⚠️  This is your FINAL WARNING - ALL DATA WILL BE PERMANENTLY LOST!"
@@ -4406,10 +4412,10 @@ check_existing_installation() {
   print_color "gray" "  "
   if [[ "$container_running" == true ]]; then
     print_color "gray" "  # Database backup (while running)"
-    print_color "gray" "  docker exec payram pg_dump -U payram payram > payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
+    print_color "gray" "  docker exec -u postgres payram pg_dump -d payram > payram-db-backup-$(date +%Y%m%d-%H%M%S).sql"
   elif [[ "$container_exists" == true ]]; then
     print_color "gray" "  # Start container temporarily for backup"
-    print_color "gray" "  docker start payram && docker exec payram pg_dump -U payram payram > backup.sql && docker stop payram"
+    print_color "gray" "  docker start payram && docker exec -u postgres payram pg_dump -d payram > backup.sql && docker stop payram"
   fi
   echo
   
