@@ -1189,6 +1189,36 @@ test_downgrade_failed_cancel_prints_the_commands() {
   expect_not_called '^docker (stop|rm|run|restart|start) '
 }
 
+# prepare-rollback that exits 3 (partly done) or 124 (killed by a timeout) with no
+# parseable JSON line says nothing about what it changed: the exit status alone
+# counts as "changed", so the lock is cancelled and PayRam restarted. The same
+# garbage with an exit status that means "could not run" (1) cancels nothing.
+test_downgrade_prepare_without_json_is_judged_by_its_exit_status() {
+  local rc
+  for rc in 3 124; do
+    new_case "downgrade-no-json-exit-$rc"
+    write_config 3.13.0 "$WEB_PORTS"
+    add_key_file "$KEY" marker
+    add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+    FAKE_PREPARE_EXIT=$rc FAKE_PREPARE_JSON='killed: no json here' run_update "1\n\n" 3.12.0
+    expect_rc 1
+    expect_called '^docker exec payram /payram cancel-rollback$'
+    expect_order '/payram cancel-rollback' '^docker restart payram'
+    expect_not_called '^docker (stop|rm|run|start) '
+    expect_container "$V313" running
+    expect_output "no reason given"
+  done
+
+  new_case downgrade-no-json-exit-1
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=1 FAKE_PREPARE_JSON='killed: no json here' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called 'cancel-rollback'
+  expect_not_called '^docker (stop|rm|run|restart|start) '
+}
+
 # Where nothing can have changed (an exit status that means "could not run"),
 # there is nothing to cancel.
 test_downgrade_prepare_that_could_not_run_is_not_cancelled() {
