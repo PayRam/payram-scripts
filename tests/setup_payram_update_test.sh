@@ -959,6 +959,32 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
 }
 
+# An install with no saved ports and no container (an earlier update stopped
+# part-way) gets the legacy fallback set, which includes 8080: the carry applies
+# to what is really published, not only to saved or running ports. The SSL
+# wizard's recreate builds its ports before the carry too.
+test_api_listen_is_carried_for_the_fallback_port_set() {
+  new_case api-listen-fallback-ports
+  write_config 3.12.0 "-"
+  add_key_file "$KEY"
+  add_image "$V312"
+  run_update "y\n1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$V313" running
+  expect_ports "80:80 443:443 8080:8080 8443:8443"
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_output "publishes port 8080"
+  expect_output "API port open"
+
+  new_case api-listen-reconfigure
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+}
+
 # The bundled database accepts only a password login (scram) over TCP and
 # `postgres` over the local socket (peer), so a dump needs
 # `docker exec -u postgres payram pg_dump -d payram`. The hints say so

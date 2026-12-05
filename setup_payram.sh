@@ -2259,15 +2259,16 @@ publishes_database_port() {
 API_CONTAINER_PORT="8080"
 API_LISTEN_CARRIED=false
 
-# True when RETAINED_PORTS or the existing container publishes the API port.
+# True when the container about to be created publishes the API port (8080). It
+# reads PUBLISH_ARGS, the one list of ports that `docker run` gets: saved ports,
+# the running container's ports and, when there are none, the legacy fallback set
+# (which includes 8080). Call it after build_publish_args.
 publishes_api_port() {
   local token
-  for token in ${RETAINED_PORTS:-}; do
-    [[ "${token##*:}" == "$API_CONTAINER_PORT" || "${token##*:}" == "$API_CONTAINER_PORT/tcp" ]] && return 0
+  for token in ${PUBLISH_ARGS[@]+"${PUBLISH_ARGS[@]}"}; do
+    [[ "$token" == --publish ]] && continue
+    [[ "${token%/tcp}" == *:"$API_CONTAINER_PORT" || "${token%/tcp}" == "$API_CONTAINER_PORT" ]] && return 0
   done
-  while IFS= read -r token; do
-    [[ "${token##*:}" == "$API_CONTAINER_PORT" ]] && return 0
-  done < <(detect_container_published_ports)
   return 1
 }
 
@@ -2283,7 +2284,7 @@ carry_api_listen_for_published_api() {
   PAYRAM_API_LISTEN="0.0.0.0"
   if [[ "$API_LISTEN_CARRIED" != true ]]; then
     API_LISTEN_CARRIED=true
-    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.13 otherwise answers on 127.0.0.1 only). To close it, drop 8080 from RETAINED_PORTS in $PAYRAM_INFO_DIR/config.env and set PAYRAM_API_LISTEN=127.0.0.1."
+    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.13 otherwise answers on 127.0.0.1 only). To close it, drop 8080 from RETAINED_PORTS in $PAYRAM_INFO_DIR/config.env and set PAYRAM_API_LISTEN=127.0.0.1. The dashboard's security card shows 'API port open' for this, with the same instructions to close it."
   fi
 }
 
@@ -3088,11 +3089,12 @@ reconfigure_container() {
 
   # Save the install key to keys/install.key before anything is stopped.
   persist_install_key || return 1
-  carry_api_listen_for_published_api
 
   # Retain the existing container's published ports across the recreate
-  # (must run before the docker rm below).
+  # (must run before the docker rm below), then decide the API listen address
+  # from the ports that will really be published.
   build_publish_args
+  carry_api_listen_for_published_api
 
   print_color "yellow" "⏹️  Stopping PayRam container..."
   docker stop payram 2>/dev/null || true
