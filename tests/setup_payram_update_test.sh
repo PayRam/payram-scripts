@@ -990,6 +990,167 @@ test_database_password_is_passed_by_name() {
   expect_not_called "test-db-password"
 }
 
+# --- going back below v3.13 ---------------------------------------------------
+# v3.13 re-seals stored values and changes the database login, so an older image
+# cannot start on its data until core's prepare-rollback has undone that. The
+# script runs `docker exec payram /payram prepare-rollback` itself, before
+# anything is stopped, and goes on only when it exits 0.
+
+# A running v3.13 container going to an older image: prepare-rollback runs after
+# the older image is downloaded and before the container is stopped.
+test_downgrade_prepares_the_rollback_first() {
+  new_case downgrade-prepare
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_called '^docker exec payram /payram prepare-rollback$'
+  expect_order '^docker pull payramapp/payram:3.12.0' '/payram prepare-rollback'
+  expect_order '/payram prepare-rollback' '^docker stop'
+  expect_not_called 'cancel-rollback'
+  expect_container "$V312" running
+  expect_no_output "payram prepare-rollback' first"
+}
+
+# Refused (exit 2, nothing changed): the update stops with core's reason, nothing
+# is stopped or removed, and there is nothing to cancel.
+test_downgrade_refused_by_prepare_rollback_changes_nothing() {
+  new_case downgrade-refused
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=2 FAKE_PREPARE_JSON='{"ok":false,"changed":false,"error":"2 payouts are still in flight"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "2 payouts are still in flight"
+  expect_not_called '^docker (stop|rm|run) '
+  expect_not_called 'cancel-rollback'
+  expect_container "$V313" running
+}
+
+# A partial prepare (exit 3) leaves the rollback lock on a container that is
+# still up: it is cancelled while it can still be reached, and nothing is stopped.
+test_downgrade_partial_prepare_is_cancelled_while_the_container_is_up() {
+  new_case downgrade-partial
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=3 FAKE_PREPARE_JSON='{"ok":false,"changed":true,"error":"stopped 2 of 5 programs"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "stopped 2 of 5 programs"
+  expect_called '^docker exec payram /payram cancel-rollback$'
+  expect_order '/payram prepare-rollback' '/payram cancel-rollback'
+  expect_not_called '^docker (stop|rm|run) '
+  if [[ -e "$STATE/container/prepared" ]]; then fail "the rollback lock is still on the container"; else pass; fi
+  expect_container "$V313" running
+}
+
+# When cancel-rollback fails too, the merchant gets the exact commands.
+test_downgrade_failed_cancel_prints_the_commands() {
+  new_case downgrade-cancel-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=3 FAKE_CANCEL_EXIT=1 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "docker exec payram /payram cancel-rollback"
+  expect_not_called '^docker (stop|rm|run) '
+}
+
+# Where nothing can have changed (an exit status that means "could not run"),
+# there is nothing to cancel.
+test_downgrade_prepare_that_could_not_run_is_not_cancelled() {
+  new_case downgrade-not-run
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=1 FAKE_PREPARE_JSON='{"ok":false,"changed":false,"error":"the database cannot be opened"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "the database cannot be opened"
+  expect_not_called 'cancel-rollback'
+  expect_not_called '^docker (stop|rm|run) '
+}
+
+# No prepare-rollback unless a v3.13+ container is running and the target is
+# known to be older: a stale marker on a running 3.12, a newer target, an
+# unknown target and a stopped container all skip it.
+test_prepare_rollback_only_for_a_running_v313_going_below_it() {
+  new_case prepare-skip-stale-marker
+  write_config 3.12.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  run_update "1\n\n" 3.12.1
+  expect_rc 0
+  expect_not_called 'prepare-rollback'
+
+  new_case prepare-skip-newer-target
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_not_called 'prepare-rollback'
+
+  new_case prepare-skip-unknown-target
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" main
+  expect_not_called 'prepare-rollback'
+
+  new_case prepare-skip-stopped-container
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS" stopped; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" 3.12.0
+  expect_not_called 'prepare-rollback'
+  expect_output "is not running"
+}
+
+# An install tagged `latest` is judged by the label of the image it runs, read
+# before the download moves the tag.
+test_prepare_rollback_reads_the_running_image_label() {
+  new_case prepare-latest-label
+  write_config latest "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "payramapp/payram:latest" "$WEB_PORTS"; add_image "payramapp/payram:latest"
+  add_image_version "payramapp/payram:latest" 3.13.0
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_called '^docker exec payram /payram prepare-rollback$'
+}
+
+# After a successful prepare the old container carries the rollback lock, so it
+# is never `docker start`ed again: when it cannot be removed the merchant is told
+# how to finish, and when the older image does not start, how to put the newer one back.
+test_downgrade_prepared_container_is_never_started_again() {
+  new_case downgrade-rm-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called '^docker start'
+  expect_output "docker rm -f payram"
+
+  new_case downgrade-start-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_RUN_FAIL=1 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called '^docker start'
+  expect_output "--tag=3.13.0"
+
+  # Without a prepare, the old behaviour stays: an unremovable container is started again.
+  new_case rm-fails-without-prepare
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.1
+  expect_rc 1
+  expect_called '^docker start payram'
+}
+
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done

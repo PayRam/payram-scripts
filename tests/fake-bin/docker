@@ -10,9 +10,15 @@
 #   images/<ref>       a local image; the file holds its ID
 #   labels/<ref>       the image's org.opencontainers.image.version label (optional)
 #
+#   container/prepared present after `/payram prepare-rollback` ran in the container:
+#                      it models core's rollback lock, so start/restart fail until
+#                      `/payram cancel-rollback` (or a new container)
+#
 # Failure switches: FAKE_PULL_FAIL (pulls fail, like a Docker Hub rate limit),
 # FAKE_RUN_FAIL (the container is created but cannot start, like a taken port),
-# FAKE_RESTART_FAIL (restart/start fail).
+# FAKE_RESTART_FAIL (restart/start fail), FAKE_RM_FAIL (rm fails),
+# FAKE_PREPARE_EXIT / FAKE_PREPARE_JSON (what prepare-rollback exits with and
+# prints; default 0 and {"ok":true,"changed":true}), FAKE_CANCEL_EXIT.
 set -u
 st="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE is not set}"
 ct="$st/container"
@@ -89,6 +95,10 @@ case "${1:-}" in
     rm -f "$ct/running"; echo payram; exit 0 ;;
   start|restart)
     [[ -d "$ct" ]] || no_container
+    if [[ -f "$ct/prepared" ]]; then
+      echo "payram is prepared for a rollback; run cancel-rollback" >&2
+      exit 1
+    fi
     if [[ -n "${FAKE_RESTART_FAIL:-}" ]]; then
       rm -f "$ct/running"
       echo "Error response from daemon: failed to start container payram" >&2
@@ -97,6 +107,10 @@ case "${1:-}" in
     touch "$ct/running"; echo payram; exit 0 ;;
   rm)
     [[ -d "$ct" ]] || no_container
+    if [[ -n "${FAKE_RM_FAIL:-}" ]]; then
+      echo "Error response from daemon: removal of container payram is already in progress" >&2
+      exit 1
+    fi
     if [[ -f "$ct/running" ]]; then
       echo "Error response from daemon: cannot remove container payram: container is running" >&2
       exit 1
@@ -143,6 +157,23 @@ case "${1:-}" in
     echo "0123456789ab"
     exit 0 ;;
   logs) echo "server started"; exit 0 ;;
-  exec) echo "  HTTP/1.1 200 OK" >&2; exit 0 ;;
+  exec)
+    case "$*" in
+      "exec payram /payram prepare-rollback")
+        [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+        echo "stopping programs" >&2
+        rc="${FAKE_PREPARE_EXIT:-0}"
+        if [[ "$rc" == 0 || "$rc" == 3 ]]; then touch "$ct/prepared"; fi
+        default_json='{"ok":true,"changed":true}'
+        printf '%s\n' "${FAKE_PREPARE_JSON:-$default_json}"
+        exit "$rc" ;;
+      "exec payram /payram cancel-rollback")
+        [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+        rc="${FAKE_CANCEL_EXIT:-0}"
+        if [[ "$rc" == 0 ]]; then rm -f "$ct/prepared"; fi
+        echo '{"ok":true}'
+        exit "$rc" ;;
+    esac
+    echo "  HTTP/1.1 200 OK" >&2; exit 0 ;;
   *) exit 0 ;;
 esac

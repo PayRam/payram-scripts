@@ -1737,6 +1737,64 @@ install_key_env_needed() {
   image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
 }
 
+# --- GOING BACK BELOW v3.13 ---
+# v3.13 re-seals stored values and changes the database login, so an older image
+# cannot start on its data until core's `prepare-rollback` has undone that.
+# prepare-rollback prints one JSON line {ok, changed, error} and exits 0 (done),
+# 2 (refused, nothing changed) or 3 (partly done). Once it has changed anything,
+# the container carries a lock that makes it refuse every start until
+# `cancel-rollback` runs inside it, so a prepared container is never `docker
+# start`ed: it is cancelled while it still runs, or it is replaced by a new one.
+
+# True when the container named payram is running.
+payram_container_running() {
+  docker ps --filter name=payram --filter status=running --format '{{.Names}}' 2>/dev/null | grep -wq '^payram$'
+}
+
+# Echo the x.y.z version of the image the existing payram container runs
+# (silent when it cannot be told). Read it BEFORE a download can move the tag.
+running_payram_version() {
+  local ref
+  ref="$(detect_container_image)"
+  [[ -n "$ref" ]] || return 0
+  payram_image_version "$ref"
+}
+
+# The "error" text of a prepare-rollback / cancel-rollback JSON line.
+rollback_report_error() {
+  printf '%s' "$1" | sed -En 's/.*"error"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p'
+}
+
+# Run `/payram prepare-rollback` in the running container. Returns 0 only when it
+# exits 0. Otherwise says why (core's own text), cancels the rollback lock while
+# the container still runs when anything may have changed, and returns 1.
+prepare_rollback_in_container() {
+  local out rc=0 report text changed=false
+  log "INFO" "PayRam $1 is running and ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} is older: preparing the data for the older version first (docker exec payram /payram prepare-rollback). This can take several minutes; do not interrupt it."
+  out="$(docker exec payram /payram prepare-rollback 2>/dev/null)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    log "SUCCESS" "PayRam is prepared for the older version"
+    return 0
+  fi
+  report="$(printf '%s\n' "$out" | tail -n 1)"
+  text="$(rollback_report_error "$report")"
+  [[ "$report" =~ \"changed\"[[:space:]]*:[[:space:]]*true ]] && changed=true
+  # 1, 2, 126, 127: refused or could not run, so nothing changed (unless core says so).
+  case "$rc" in 1|2|126|127) ;; *) changed=true ;; esac
+  log "ERROR" "PayRam could not be prepared for the older version (exit $rc): ${text:-no reason given}"
+  if [[ "$changed" == true ]]; then
+    log "WARN" "prepare-rollback may have changed PayRam; removing its rollback lock while the container still runs..."
+    if docker exec payram /payram cancel-rollback >/dev/null 2>&1; then
+      log "INFO" "Rollback lock removed. Check that PayRam answers (docker logs payram); if it does not, restart it with: docker restart payram"
+    else
+      log "ERROR" "Could not remove the rollback lock. Run this yourself, then restart: docker exec payram /payram cancel-rollback && docker restart payram"
+    fi
+  else
+    log "INFO" "Nothing was changed: the existing PayRam container is untouched and still running"
+  fi
+  return 1
+}
+
 # Overwrite FILE and remove it (shred where it exists, else one pass of random
 # bytes). Best effort: on a journaling or copy-on-write filesystem old blocks
 # can survive, which is why the key file is the only place the key is kept.
@@ -2887,7 +2945,14 @@ update_payram_container() {
 deploy_payram_container_update() {
   local is_same_version="${1:-false}"
   local image="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+  local running_version="" running_ref="" prepared=false target_version
   show_progress 10 10 "Deploying updated PayRam container..."
+
+  # What runs now, read before the download below can move a tag such as latest.
+  if payram_container_running; then
+    running_version="$(running_payram_version)"
+    running_ref="$(detect_container_image)"
+  fi
 
   # Generate AES key if not exists
   if [[ -z "$AES_KEY" ]]; then
@@ -2910,8 +2975,17 @@ deploy_payram_container_update() {
   fi
 
   carry_api_listen_for_published_api
-  if install_key_persisted_by_core && image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"; then
-    log "WARN" "This install already runs v3.13 or newer, and ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} is older. v3.13 re-seals stored values and changes the database login; going back needs 'docker exec payram payram prepare-rollback' first (the dashboard updater runs it). This script does not."
+
+  # Going below v3.13: prepare the data for the older version before anything is
+  # stopped. Only a running v3.13+ container to a target KNOWN to be older.
+  target_version="$(payram_image_version "$image")"
+  if [[ -n "$target_version" ]] && version_predates_v313 "$target_version"; then
+    if [[ -n "$running_version" ]] && ! version_predates_v313 "$running_version"; then
+      prepare_rollback_in_container "$running_version" || return 1
+      prepared=true
+    elif install_key_persisted_by_core && payram_container_exists && ! payram_container_running; then
+      log "WARN" "PayRam is not running, so prepare-rollback cannot run. If it last ran v3.13 or newer, ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} cannot read its data: start the newer version, run 'docker exec payram /payram prepare-rollback', then update again."
+    fi
   fi
 
   if payram_container_exists; then
@@ -2919,8 +2993,13 @@ deploy_payram_container_update() {
     docker stop payram >/dev/null 2>&1 || true
     log "INFO" "Removing the old PayRam container..."
     if ! docker rm -v payram >/dev/null 2>&1; then
-      log "ERROR" "Could not remove the old PayRam container; starting it again unchanged"
-      docker start payram >/dev/null 2>&1 || true
+      if [[ "$prepared" == true ]]; then
+        # Prepared and stopped: `docker start` would be refused. Replace it.
+        log "ERROR" "Could not remove the old PayRam container, and it is prepared for the older version, so it will not start again. Remove it with: docker rm -f payram  - then run this script again with --tag=$target_version to finish going back, or with --tag=$(payram_image_tag "$running_ref") to put the newer version back (a new container does not carry the rollback lock)."
+      else
+        log "ERROR" "Could not remove the old PayRam container; starting it again unchanged"
+        docker start payram >/dev/null 2>&1 || true
+      fi
       return 1
     fi
   fi
@@ -2958,6 +3037,9 @@ deploy_payram_container_update() {
   else
     log "ERROR" "PayRam container failed to start"
     log "INFO" "Check logs with: docker logs payram"
+    if [[ "$prepared" == true ]]; then
+      log "INFO" "The data is prepared for the older version. To run the newer version again, use: --update --tag=$(payram_image_tag "$running_ref") (the new container does not carry the rollback lock)."
+    fi
     return 1
   fi
 }
