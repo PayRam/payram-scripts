@@ -1675,24 +1675,50 @@ persist_install_key() {
   return 0
 }
 
+# Echo the x.y.z version of the payramapp/payram image REF (a "name:tag"
+# reference), or nothing when it cannot be told. ONE rule: the image's
+# org.opencontainers.image.version label first (set on every release image,
+# 3.10.0 to 3.12.0 checked; arm64 images carry "-arm64" after the version),
+# then a numeric tag (3.13.0, v3.13.0, 3.13.0-arm64). A tag like "latest" is
+# only as good as the label. The image has to be local for the label to be read.
+payram_image_version() {
+  local ref="$1" label="" tag
+  label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$ref" 2>/dev/null || true)"
+  label="${label#v}"
+  if [[ "$label" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  tag="${ref##*:}"
+  tag="${tag#v}"
+  if [[ "$tag" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+  return 0
+}
+
+# True when image REF is older than 3.13.0 (it reads the install key only from
+# its environment). When the version cannot be told the image is treated as old
+# and handed the key, so it still starts, and the merchant is told.
+image_predates_key_file() {
+  local ref="$1" version major minor
+  version="$(payram_image_version "$ref")"
+  if [[ -z "$version" ]]; then
+    log "WARN" "Cannot tell which PayRam version $ref is (no version label, no numeric tag); treating it as older than 3.13, so the install key is passed through the container environment"
+    return 0
+  fi
+  major="${version%%.*}"
+  minor="${version#*.}"; minor="${minor%%.*}"
+  (( major < 3 || (major == 3 && minor < 13) ))
+}
+
 # True when the container must be handed AES_KEY through its environment:
 # an image older than v3.13 (it reads only the environment), or an install
 # that predates the key file, until the v3.13 container has stored the key.
 install_key_env_needed() {
   [[ -n "${AES_KEY:-}" ]] || return 1
-  image_tag_predates_key_file "${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" && return 0
+  image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" && return 0
   [[ "$INSTALL_KEY_FROM_SAVED_STATE" == true ]] && ! install_key_persisted_by_core
-}
-
-# True for a numeric tag older than 3.13.0 (3.12.0, v3.9.1, 3.12.0-arm64).
-# Tags like "latest" are taken to be current.
-image_tag_predates_key_file() {
-  local tag="${1#v}"
-  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\. ]]; then
-    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
-    (( major < 3 || (major == 3 && minor < 13) )) && return 0
-  fi
-  return 1
 }
 
 # After a successful start: once the container has stored the key, save the
@@ -2751,9 +2777,6 @@ deploy_payram_container_update() {
   if [[ -z "$AES_KEY" ]]; then
     generate_aes_key
   fi
-  if install_key_persisted_by_core && image_tag_predates_key_file "${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"; then
-    log "WARN" "This install already runs v3.13 or newer, and ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} is older. v3.13 re-seals stored values and changes the database login; going back needs 'docker exec payram payram prepare-rollback' first (the dashboard updater runs it). This script does not."
-  fi
   # An install made before v3.13 keeps its key in config.env or in
   # ~/.payraminfo/aes/: save it to keys/install.key now, before anything is
   # stopped. The old file stays where it is.
@@ -2768,6 +2791,10 @@ deploy_payram_container_update() {
       log "ERROR" "PayRam is not running: there is no PayRam container and $image could not be downloaded. Run the update again once the download works."
     fi
     return 1
+  fi
+
+  if install_key_persisted_by_core && image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"; then
+    log "WARN" "This install already runs v3.13 or newer, and ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} is older. v3.13 re-seals stored values and changes the database login; going back needs 'docker exec payram payram prepare-rollback' first (the dashboard updater runs it). This script does not."
   fi
 
   if payram_container_exists; then

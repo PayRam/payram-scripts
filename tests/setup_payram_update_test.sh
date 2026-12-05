@@ -67,6 +67,12 @@ add_container() {
   if [[ "${3:-running}" == "running" ]]; then touch "$STATE/container/running"; fi
 }
 
+# add_image_version REF VERSION: the image's org.opencontainers.image.version label.
+add_image_version() {
+  mkdir -p "$STATE/labels"
+  printf '%s' "$2" > "$STATE/labels/$(printf '%s' "$1" | tr '/:@' '___')"
+}
+
 # add_image REF: a local image, named the way tests/fake-bin/docker names it.
 add_image() {
   printf 'sha256:%s' "$(printf '%s' "$1" | cksum | cut -d' ' -f1)" \
@@ -106,6 +112,7 @@ keys_dir() { printf '%s' "$HOME_DIR/$KEYS_REL"; }
 # add_key_file KEY [marker]: a keys folder as v3.13 leaves it.
 add_key_file() {
   mkdir -p "$(keys_dir)"
+  rm -f "$(keys_dir)/install.key"
   printf '%s' "$1" > "$(keys_dir)/install.key"
   chmod 0440 "$(keys_dir)/install.key"
   if [[ "${2:-}" == "marker" ]]; then : > "$(keys_dir)/.install-key-in-file"; fi
@@ -770,6 +777,48 @@ test_no_quantum_wording() {
   else
     pass
   fi
+}
+
+# One rule decides whether an image is older than v3.13: its version label
+# first, its numeric tag second. "latest" is whatever its label says; with no
+# label and no numeric tag nothing is known, and the image is treated as old
+# (it is handed the key, so it still starts) with a warning.
+test_image_version_rule_label_first_then_tag() {
+  local case_name ref label tag expected out
+  new_case image-version-rule
+  for case_name in \
+    "latest|3.13.0|latest|NO" \
+    "latest|3.12.0|latest|YES" \
+    "latest|3.13.0-arm64|latest-arm64|NO" \
+    "latest|3.12.0-arm64|latest-arm64|YES" \
+    "latest||latest|YES" \
+    "3.13.0||3.13.0|NO" \
+    "3.12.0||3.12.0|YES" \
+    "v3.13.1||v3.13.1|NO" \
+    "3.13.0|3.12.0|3.13.0|YES" \
+    "3.12.0|3.13.0|3.12.0|NO" \
+    "main||main|YES"; do
+    # fields: (unused)|version label|tag|expected: does the container need AES_KEY?
+    label="$(printf '%s' "$case_name" | cut -d'|' -f2)"
+    tag="$(printf '%s' "$case_name" | cut -d'|' -f3)"
+    expected="$(printf '%s' "$case_name" | cut -d'|' -f4)"
+    ref="payramapp/payram:$tag"
+    rm -rf "$STATE/images" "$STATE/labels"; mkdir -p "$STATE/images"
+    add_image "$ref"
+    if [[ -n "$label" ]]; then add_image_version "$ref" "$label"; fi
+    add_key_file "$KEY" marker
+    run_setup "get_payram_directories; AES_KEY=$KEY; IMAGE_TAG='$tag'; if install_key_env_needed; then echo YES; else echo NO; fi" ""
+    out="$(grep -E '^(YES|NO)$' "$CASE_DIR/out" | tail -1)"
+    if [[ "$out" == "$expected" ]]; then pass; else fail "image '$tag' with label '${label:-none}': needs key $out, expected $expected"; fi
+  done
+}
+
+test_unknown_image_version_warns() {
+  new_case unknown-image-version
+  add_image "payramapp/payram:latest"
+  add_key_file "$KEY" marker
+  run_setup "get_payram_directories; AES_KEY=$KEY; IMAGE_TAG=latest; install_key_env_needed || true" ""
+  expect_output "Cannot tell which PayRam version payramapp/payram:latest is"
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

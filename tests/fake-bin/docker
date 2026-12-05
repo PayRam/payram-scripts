@@ -8,6 +8,7 @@
 #   container/running  present while the container runs
 #   container/env      the container's environment, one NAME=value per line
 #   images/<ref>       a local image; the file holds its ID
+#   labels/<ref>       the image's org.opencontainers.image.version label (optional)
 #
 # Failure switches: FAKE_PULL_FAIL (pulls fail, like a Docker Hub rate limit),
 # FAKE_RUN_FAIL (the container is created but cannot start, like a taken port),
@@ -47,7 +48,12 @@ case "${1:-}" in
     ref="$(last_arg "$@")"
     f="$(image_file "$ref")"
     [[ -f "$f" ]] || { echo "Error: No such image: $ref" >&2; exit 1; }
-    if [[ -n "$(format_arg "$@")" ]]; then cat "$f"; echo; else echo "[{}]"; fi
+    case "$(format_arg "$@")" in
+      "") echo "[{}]" ;;
+      # The image's version label (tests put it in $FAKE_DOCKER_STATE/labels/<image file name>).
+      *Labels*) cat "$st/labels/$(basename "$f")" 2>/dev/null; echo ;;
+      *) cat "$f"; echo ;;
+    esac
     exit 0 ;;
   images)
     for f in "$st"/images/*; do [[ -f "$f" ]] && { cat "$f"; echo; }; done | sort -u
