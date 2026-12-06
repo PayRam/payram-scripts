@@ -272,6 +272,13 @@ two_factor_grant_file() {
 	echo "$(dirname "${TOKEN_FILE:-./x}")/two-factor-grant.env"
 }
 
+# True when a response body carries a two-factor refusal code
+# (TWO_FACTOR_CODE_REQUIRED or any other TWO_FACTOR_* code): the change needs a
+# fresh code from the authenticator app, which is not a permission problem.
+is_two_factor_refusal() {
+	echo "$1" | grep -Eq '"TWO_FACTOR_[A-Z_]+"'
+}
+
 api() {
 	local method="$1"
 	local path="$2"
@@ -1393,7 +1400,13 @@ ensure_config() {
 			parse_response "$res"
 			case "$HTTP_CODE" in
 				200) echo "Set server URL (payram.server.url) from ${base_url}" ;;
-				403) echo "Server URL is unset and this token is not root — sign in as the root member and re-run ensure-config, or payment-link creation will fail." ; return 1 ;;
+				403)
+					if is_two_factor_refusal "$HTTP_BODY"; then
+						echo "Server URL is unset and a fresh authenticator code is required to set it — re-run ensure-config in a terminal and enter the code from your authenticator app."
+					else
+						echo "Server URL is unset and this token is not root — sign in as the root member and re-run ensure-config, or payment-link creation will fail."
+					fi
+					return 1 ;;
 				*) echo "Warning: could not set server URL (HTTP $HTTP_CODE) — payment-link creation may fail until it is set." ; return 1 ;;
 			esac
 		fi
