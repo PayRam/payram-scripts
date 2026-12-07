@@ -67,6 +67,12 @@ add_container() {
   if [[ "${3:-running}" == "running" ]]; then touch "$STATE/container/running"; fi
 }
 
+# add_image_version REF VERSION: the image's org.opencontainers.image.version label.
+add_image_version() {
+  mkdir -p "$STATE/labels"
+  printf '%s' "$2" > "$STATE/labels/$(printf '%s' "$1" | tr '/:@' '___')"
+}
+
 # add_image REF: a local image, named the way tests/fake-bin/docker names it.
 add_image() {
   printf 'sha256:%s' "$(printf '%s' "$1" | cksum | cut -d' ' -f1)" \
@@ -95,6 +101,35 @@ write_config() {
     echo "ORIGINAL_USER=\"$(whoami)\""
     echo "PAYRAM_HOME=\"$HOME_DIR\""
   } > "$HOME_DIR/.payraminfo/config.env"
+}
+
+# set_config NAME VALUE: add a line to config.env; the last line wins when it is sourced.
+set_config() { printf '%s="%s"\n' "$1" "$2" >> "$HOME_DIR/.payraminfo/config.env"; }
+
+# Where the install key lives on the host (the bind mount of /root/payram).
+KEYS_REL=".payram-core/keys"
+keys_dir() { printf '%s' "$HOME_DIR/$KEYS_REL"; }
+# add_key_file KEY [marker]: a keys folder as v3.13 leaves it.
+add_key_file() {
+  mkdir -p "$(keys_dir)"
+  rm -f "$(keys_dir)/install.key"
+  printf '%s' "$1" > "$(keys_dir)/install.key"
+  chmod 0440 "$(keys_dir)/install.key"
+  if [[ "${2:-}" == "marker" ]]; then : > "$(keys_dir)/.install-key-in-file"; fi
+}
+# add_marker: the container has stored the key itself.
+add_marker() { mkdir -p "$(keys_dir)"; : > "$(keys_dir)/.install-key-in-file"; }
+# add_legacy_aes_file KEY: ~/.payraminfo/aes/<key> as installers before v3.13 wrote it.
+add_legacy_aes_file() {
+  mkdir -p "$HOME_DIR/.payraminfo/aes"
+  printf 'AES_KEY=%s\n' "$1" > "$HOME_DIR/.payraminfo/aes/$1"
+  chmod 600 "$HOME_DIR/.payraminfo/aes/$1"
+}
+# add_container_env "NAME=value ...": the environment the existing container runs with.
+add_container_env() {
+  local pair
+  mkdir -p "$STATE/container"
+  for pair in "$@"; do printf '%s\n' "$pair" >> "$STATE/container/env"; done
 }
 
 # run_setup "CODE" KEYSTROKES [NEW_IMAGE_TAG]: runs CODE in a shell that has
@@ -127,7 +162,7 @@ fail() {
 }
 
 expect_rc() {
-  if [[ "$RC" == "$1" ]]; then pass; else fail "exit status $RC, expected $1"; fi
+  if [[ "$RC" == "$1" ]]; then pass; else fail "exit status $RC, expected $1; last output: $(tail -3 "$CASE_DIR/out" | tr '\n' ' ' | cut -c1-300)"; fi
 }
 expect_called() {
   if grep -q -E -- "$1" "$STATE/calls"; then pass; else fail "no call matching: $1"; fi
@@ -192,6 +227,34 @@ expect_config_ports() {
   actual="$(set +u; source "$HOME_DIR/.payraminfo/config.env"; printf '%s\n' ${RETAINED_PORTS-<unset>} | sort | tr '\n' ' ' | sed 's/ *$//')"
   expected="$(printf '%s\n' $1 | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ *$//')"
   if [[ "$actual" == "$expected" ]]; then pass; else fail "config.env RETAINED_PORTS '$actual', expected '$expected'"; fi
+}
+
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+# expect_key_file VALUE: keys/install.key holds exactly VALUE.
+expect_key_file() {
+  local f actual
+  f="$(keys_dir)/install.key"
+  if [[ ! -f "$f" ]]; then fail "no $f"; return; fi
+  actual="$(cat "$f")"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "install.key holds '$actual', expected '$1'"; fi
+}
+# expect_key_file_mode MODE: the mode of keys/install.key.
+expect_key_file_mode() {
+  local actual
+  actual="$(file_mode "$(keys_dir)/install.key" 2>/dev/null)"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "install.key mode '$actual', expected '$1'"; fi
+}
+# expect_container_env NAME VALUE / expect_no_container_env NAME: what the
+# container was started with (tests/fake-bin/docker records it).
+expect_container_env() {
+  if grep -q -x -F -- "$1=$2" "$STATE/container/env" 2>/dev/null; then pass; else fail "container env lacks $1=$2"; fi
+}
+expect_no_container_env() {
+  if grep -q -E -- "^$1=" "$STATE/container/env" 2>/dev/null; then fail "container env has $1"; else pass; fi
+}
+# expect_no_secret_in_calls VALUE: the value is on no docker command line.
+expect_no_secret_in_calls() {
+  if grep -q -F -- "$1" "$STATE/calls"; then fail "docker was called with the secret on its command line"; else pass; fi
 }
 
 # --- scenarios ----------------------------------------------------------------
@@ -503,6 +566,793 @@ test_fresh_install_publishes_primary_mapping() {
   expect_container "$CURRENT" running
   expect_ports "80:80 443:443"
   expect_order "^docker pull $CURRENT" "^docker run"
+}
+
+# --- v3.13: the install key and the optional container settings ----------------
+V313="payramapp/payram:3.13.0"
+V312="payramapp/payram:3.12.0"
+KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# A new install writes the key it generates to keys/install.key (mode 0400),
+# starts the container without AES_KEY, creates no file named after the key,
+# and publishes neither 5432 nor 8080.
+test_new_install_writes_key_file_and_no_aes_env() {
+  local key
+  new_case new-install-key-file
+  write_config 3.13.0 -
+  set_config AES_KEY ""
+  run_setup "get_payram_directories; load_configuration; PRIMARY_PORT_MAPPING='80:80 443:443'; deploy_payram_container" "\n"
+  expect_rc 0
+  expect_container "$V313" running
+  key="$(cat "$(keys_dir)/install.key" 2>/dev/null)"
+  if [[ "$key" =~ ^[0-9a-f]{64}$ ]]; then pass; else fail "install.key does not hold a 64-digit hex key: '$key'"; fi
+  expect_key_file_mode 400
+  expect_not_called "AES_KEY"
+  expect_no_container_env AES_KEY
+  expect_no_secret_in_calls "$key"
+  expect_not_called "test-db-password"
+  expect_config AES_KEY ""
+  if [[ -e "$HOME_DIR/.payraminfo/aes" ]]; then fail "a file named after the key was created in ~/.payraminfo/aes"; else pass; fi
+  expect_ports "80:80 443:443"
+  expect_not_called "--publish [^ ]*8080"
+  expect_not_called "--publish [^ ]*5432"
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_output "quantum"
+}
+
+# An existing install keeps its key in config.env and in ~/.payraminfo/aes/<key>.
+# The first v3.13 update saves it to keys/install.key and leaves the old file
+# in place. Core adopts a key file that is already there, so a v3.13 image is
+# never handed the key: it must not end up in `docker inspect`. config.env
+# stops carrying it as soon as the key file exists.
+test_existing_install_migrates_old_key_file() {
+  new_case migrate-old-key-file
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config AES_KEY "$KEY"
+  add_legacy_aes_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"
+  add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$V313" running
+  expect_key_file "$KEY"
+  expect_key_file_mode 400
+  if [[ "$(cat "$HOME_DIR/.payraminfo/aes/$KEY")" == "AES_KEY=$KEY" ]]; then pass; else fail "the old key file was changed"; fi
+  expect_not_called "AES_KEY"
+  expect_no_container_env AES_KEY
+  expect_no_secret_in_calls "$KEY"
+  expect_config AES_KEY ""
+}
+
+# Once the container has stored the key (the marker exists), it is not passed
+# again and config.env stops carrying it.
+test_key_is_not_passed_after_the_container_stored_it() {
+  new_case key-not-passed-after-marker
+  write_config 3.13.0 "$WEB_PORTS"
+  set_config AES_KEY "$KEY"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_container "payramapp/payram:3.13.1" running
+  expect_not_called "AES_KEY"
+  expect_no_container_env AES_KEY
+  expect_config AES_KEY ""
+  expect_key_file "$KEY"
+}
+
+# The key of an install whose config.env lost it is found in the single old
+# key file; PayRam is never started with a freshly generated key instead.
+test_key_recovered_from_old_key_file_when_config_lacks_it() {
+  new_case key-from-old-file
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config AES_KEY ""
+  add_legacy_aes_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"
+  add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_key_file "$KEY"
+  expect_no_container_env AES_KEY
+  expect_no_output "Generating secure AES-256"
+}
+
+# keys/install.key is what PayRam reads: when it differs from the saved key,
+# it wins, is never overwritten, and the merchant is told.
+test_key_file_wins_over_saved_key() {
+  new_case key-file-wins
+  write_config 3.13.0 "$WEB_PORTS"
+  set_config AES_KEY "saved-key-that-differs"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_output "differs from"
+  expect_key_file "$KEY"
+  expect_no_secret_in_calls "saved-key-that-differs"
+}
+
+# An image older than v3.13 reads the key from its environment only, so it is
+# handed over (by name) even when the key file already exists.
+test_image_older_than_v313_still_gets_the_key() {
+  new_case old-image-gets-key
+  write_config 3.11.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "payramapp/payram:3.11.0" "$WEB_PORTS"
+  add_image "payramapp/payram:3.11.0"
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_container "$V312" running
+  expect_container_env AES_KEY "$KEY"
+  expect_no_secret_in_calls "$KEY"
+}
+
+# The three optional settings reach the container, by name (a lookup URL can
+# carry a token), are saved in config.env, and survive the next update and the
+# SSL wizard's recreate without being set again.
+test_optional_settings_reach_the_container_and_survive_updates() {
+  new_case optional-settings
+  local url='https://geo.example/{ip}?token=s3cret'
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  PAYRAM_API_LISTEN=0.0.0.0 PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS=true PAYRAM_GEO_LOOKUP_URL="$url" \
+    run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS true
+  expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
+  expect_called "^docker run .* -e PAYRAM_API_LISTEN( |$)"
+  expect_no_secret_in_calls "s3cret"
+  expect_config PAYRAM_API_LISTEN 0.0.0.0
+  expect_config PAYRAM_GEO_LOOKUP_URL "$url"
+  # The next update, with nothing set in the environment.
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
+  # The SSL wizard recreates from config.env.
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS true
+  expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
+  # Settings left out stay out: a new install gets PayRam's defaults.
+  new_case optional-settings-unset
+  write_config 3.13.0 "80:80 443:443"
+  add_key_file "$KEY" marker
+  add_container "$V313" "80:80 443:443"
+  add_image "$V313"
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS
+  expect_no_container_env PAYRAM_GEO_LOOKUP_URL
+  expect_not_called "PAYRAM_API_LISTEN"
+}
+
+# A container already started with a setting (for example after a dashboard
+# update) keeps it when the installer recreates it and config.env has none.
+test_optional_settings_are_kept_from_the_running_container() {
+  new_case optional-settings-from-container
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_container_env "PATH=/usr/bin" "PAYRAM_API_LISTEN=0.0.0.0"
+  add_image "$V313"
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_config PAYRAM_API_LISTEN 0.0.0.0
+}
+
+# config.env is sourced as root on every run: a value that could carry shell
+# syntax is refused before anything is stopped, and never reaches the file.
+test_unsafe_optional_setting_is_refused_before_anything_changes() {
+  local bad
+  new_case unsafe-optional-setting
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"
+  add_image "$V313"
+  for bad in '0.0.0.0"; touch '"$CASE_DIR"'/pwned; "' '$(touch '"$CASE_DIR"'/pwned)' 'a b'; do
+    PAYRAM_API_LISTEN="$bad" run_update "2\n\n" 3.13.0
+    expect_rc 1
+    expect_not_called "^docker (stop|rm|run|restart)"
+    expect_container "$V313" running
+    expect_config PAYRAM_API_LISTEN "<unset>"
+    if [[ -e "$CASE_DIR/pwned" ]]; then fail "a setting value was executed"; else pass; fi
+  done
+  PAYRAM_GEO_LOOKUP_URL='http://x/$(id)' run_update "2\n\n" 3.13.0
+  expect_rc 1
+  expect_not_called "^docker (stop|rm|run|restart)"
+}
+
+# The installer no longer calls its randomness "quantum-secure".
+test_no_quantum_wording() {
+  new_case no-quantum-wording
+  if grep -n -i "quantum" "$SETUP_SCRIPT" > "$CASE_DIR/quantum" 2>&1; then
+    fail "setup_payram.sh still says: $(head -1 "$CASE_DIR/quantum")"
+  else
+    pass
+  fi
+}
+
+# One rule decides whether an image is older than v3.13: its version label
+# first, its numeric tag second. "latest" is whatever its label says; with no
+# label and no numeric tag nothing is known, and the image is treated as old
+# (it is handed the key, so it still starts) with a warning.
+test_image_version_rule_label_first_then_tag() {
+  local case_name ref label tag expected out
+  new_case image-version-rule
+  for case_name in \
+    "latest|3.13.0|latest|NO" \
+    "latest|3.12.0|latest|YES" \
+    "latest|3.13.0-arm64|latest-arm64|NO" \
+    "latest|3.12.0-arm64|latest-arm64|YES" \
+    "latest||latest|YES" \
+    "3.13.0||3.13.0|NO" \
+    "3.12.0||3.12.0|YES" \
+    "v3.13.1||v3.13.1|NO" \
+    "3.13.0|3.12.0|3.13.0|YES" \
+    "3.12.0|3.13.0|3.12.0|NO" \
+    "main||main|YES"; do
+    # fields: (unused)|version label|tag|expected: does the container need AES_KEY?
+    label="$(printf '%s' "$case_name" | cut -d'|' -f2)"
+    tag="$(printf '%s' "$case_name" | cut -d'|' -f3)"
+    expected="$(printf '%s' "$case_name" | cut -d'|' -f4)"
+    ref="payramapp/payram:$tag"
+    rm -rf "$STATE/images" "$STATE/labels"; mkdir -p "$STATE/images"
+    add_image "$ref"
+    if [[ -n "$label" ]]; then add_image_version "$ref" "$label"; fi
+    add_key_file "$KEY" marker
+    run_setup "get_payram_directories; AES_KEY=$KEY; IMAGE_TAG='$tag'; if install_key_env_needed; then echo YES; else echo NO; fi" ""
+    out="$(grep -E '^(YES|NO)$' "$CASE_DIR/out" | tail -1)"
+    if [[ "$out" == "$expected" ]]; then pass; else fail "image '$tag' with label '${label:-none}': needs key $out, expected $expected"; fi
+  done
+}
+
+test_unknown_image_version_warns() {
+  new_case unknown-image-version
+  add_image "payramapp/payram:latest"
+  add_key_file "$KEY" marker
+  run_setup "get_payram_directories; AES_KEY=$KEY; IMAGE_TAG=latest; install_key_env_needed || true" ""
+  expect_output "Cannot tell which PayRam version payramapp/payram:latest is"
+}
+
+# The old key-named file ~/.payraminfo/aes/<key> is offered for secure removal
+# once the container has stored the key (marker) and the key file holds the
+# same value. Enter means yes; --yes (ASSUME_YES) skips the question. It is
+# never removed when the values differ, the key file is missing or empty, the
+# marker is missing, or nobody answered.
+expect_old_key_file() {
+  if [[ -f "$HOME_DIR/.payraminfo/aes/$1" ]]; then if [[ "$2" == kept ]]; then pass; else fail "the old key file is still there"; fi
+  else if [[ "$2" == removed ]]; then pass; else fail "the old key file was removed"; fi; fi
+}
+test_old_key_file_removal_offer() {
+  new_case old-key-file-removal
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; offer_old_key_file_removal" "\n"
+  expect_rc 0
+  expect_output "still holds the install key"
+  expect_no_output "$KEY"
+  expect_old_key_file "$KEY" removed
+  if [[ -d "$HOME_DIR/.payraminfo/aes" ]]; then fail "the empty aes folder is still there"; else pass; fi
+  expect_key_file "$KEY"
+
+  new_case old-key-file-removal-declined
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; offer_old_key_file_removal" "n\n"
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-no-answer
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-yes-flag
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_no_output "still holds the install key"
+  expect_old_key_file "$KEY" removed
+
+  new_case old-key-file-removal-values-differ
+  add_legacy_aes_file "$KEY"; add_key_file "another-key" marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+  expect_key_file "another-key"
+
+  new_case old-key-file-removal-key-file-missing
+  add_legacy_aes_file "$KEY"; add_marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-key-file-empty
+  add_legacy_aes_file "$KEY"; add_key_file "" marker
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+
+  new_case old-key-file-removal-no-marker
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY"
+  run_setup "get_payram_directories; ASSUME_YES=true; offer_old_key_file_removal" ""
+  expect_old_key_file "$KEY" kept
+}
+
+# An update ends with the offer, and --yes is documented.
+test_update_offers_old_key_file_removal_and_yes_flag_is_documented() {
+  new_case update-removal-offer
+  write_config 3.13.0 "$WEB_PORTS"
+  add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  run_setup "ASSUME_YES=true; update_payram_container" "1\n\n" 3.13.1
+  expect_rc 0
+  expect_container "payramapp/payram:3.13.1" running
+  expect_old_key_file "$KEY" removed
+  if bash "$SETUP_SCRIPT" --help | grep -q -- "--yes"; then pass; else fail "--help does not mention --yes"; fi
+}
+
+# v3.13 binds the API to 127.0.0.1 unless PAYRAM_API_LISTEN says otherwise. An
+# install whose container publishes 8080 would stop answering there (and the
+# update would be judged failed), so it keeps PAYRAM_API_LISTEN=0.0.0.0 with a
+# notice. Only a target image of v3.13 or newer is affected; a new install, an
+# install that publishes no 8080, an explicit setting and an older target are
+# left alone.
+test_api_listen_is_carried_for_installs_that_publish_8080() {
+  new_case api-listen-carried
+  write_config 3.12.0 "$WEB_PORTS"
+  add_key_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$V313" running
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_config PAYRAM_API_LISTEN 0.0.0.0
+  expect_output "publishes port 8080"
+  # The next update keeps it without the notice being needed again.
+  run_update "1\n\n" 3.13.1
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  new_case api-listen-not-carried-without-8080
+  write_config 3.12.0 "80:80 443:443"
+  add_container "$V312" "80:80 443:443"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_output "publishes port 8080"
+
+  new_case api-listen-not-carried-to-an-older-image
+  write_config 3.11.0 "$WEB_PORTS"
+  add_container "payramapp/payram:3.11.0" "$WEB_PORTS"; add_image "payramapp/payram:3.11.0"
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+
+  new_case api-listen-explicit-setting-wins
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN 127.0.0.1
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 127.0.0.1
+  expect_no_output "publishes port 8080"
+
+  # An install already on v3.13 or newer is never changed: one that closed 8080
+  # (or whose container lost the setting) is not reopened by a later update.
+  new_case api-listen-already-on-v313-is-never-changed
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "2\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_output "publishes port 8080"
+
+  # An empty setting counts as unset (config.env keeps the line, empty).
+  new_case api-listen-empty-counts-as-unset
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN ""
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  # A non-empty setting of any value wins.
+  new_case api-listen-other-value-wins
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN "10.0.0.5"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 10.0.0.5
+
+  # The version of a "latest" image comes from its label.
+  new_case api-listen-latest-by-label
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.13.0
+  run_update "1\n\n" latest
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+}
+
+# An install with no saved ports and no container (an earlier update stopped
+# part-way) gets the legacy fallback set, which includes 8080: the carry applies
+# to what is really published, not only to saved or running ports. The SSL
+# wizard's recreate builds its ports before the carry too.
+test_api_listen_is_carried_for_the_fallback_port_set() {
+  new_case api-listen-fallback-ports
+  write_config 3.12.0 "-"
+  add_key_file "$KEY"
+  add_image "$V312"
+  run_update "y\n1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$V313" running
+  expect_ports "80:80 443:443 8080:8080 8443:8443"
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_output "publishes port 8080"
+  expect_output "API port open"
+
+  # The SSL wizard's recreate keeps what the install already carries and adds nothing.
+  new_case api-listen-reconfigure-keeps-the-saved-value
+  write_config 3.13.0 "$WEB_PORTS"
+  set_config PAYRAM_API_LISTEN 0.0.0.0
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+
+  new_case api-listen-reconfigure-adds-nothing
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+}
+
+# The carry rule, one for the script and the updater: PAYRAM_API_LISTEN=0.0.0.0
+# only when the OLD image is below 3.13, the NEW one is 3.13 or newer (label,
+# then tag), the old container published 8080, and the setting is empty.
+test_api_listen_carry_rule_table() {
+  new_case api-listen-old-unknown-version
+  write_config main "$WEB_PORTS"
+  add_container "payramapp/payram:main" "$WEB_PORTS"; add_image "payramapp/payram:main"
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+
+  new_case api-listen-old-below-new-latest-label-old
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"
+  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.12.1
+  run_update "1\n\n" latest
+  expect_rc 0
+  expect_no_container_env PAYRAM_API_LISTEN
+}
+
+# The bundled database accepts only a password login (scram) over TCP and
+# `postgres` over the local socket (peer), so a dump needs
+# `docker exec -u postgres payram pg_dump -d payram`. The hints say so
+# everywhere; none still shows `pg_dump -U payram`, which asks for a password.
+test_backup_hints_use_the_peer_login() {
+  new_case backup-hints
+  if grep -n "pg_dump -U" "$SETUP_SCRIPT" > "$CASE_DIR/old-hints"; then
+    fail "an old pg_dump hint is left: $(head -1 "$CASE_DIR/old-hints" | cut -c1-120)"
+  else
+    pass
+  fi
+  # One owner for the command (a comment may quote it) and every hint goes through it.
+  if [[ "$(grep -v '^[[:space:]]*#' "$SETUP_SCRIPT" | grep -c 'docker exec -u postgres payram pg_dump')" -eq 1 ]]; then pass; else fail "the pg_dump command is not written exactly once"; fi
+  if [[ "$(grep -v '^[[:space:]]*#' "$SETUP_SCRIPT" | grep -c 'print_database_backup_hint ')" -ge 4 ]]; then pass; else fail "fewer than 4 hints use print_database_backup_hint"; fi
+  if grep -q "payram/payram123" "$SETUP_SCRIPT"; then fail "the script still presents payram/payram123 as the database login"; else pass; fi
+
+  # Bundled database: the peer-login dump, also in the form for a stopped container.
+  run_setup 'DB_HOST=localhost; print_database_backup_hint backup.sql; print_database_backup_hint backup.sql stopped' ""
+  expect_rc 0
+  expect_output "docker exec -u postgres payram pg_dump -d payram > backup.sql"
+  expect_output "docker start payram && docker exec -u postgres payram pg_dump -d payram > backup.sql && docker stop payram"
+
+  # External database: there is no bundled server to exec into.
+  run_setup 'DB_HOST=db.example.com; print_database_backup_hint backup.sql; print_database_backup_hint backup.sql stopped' ""
+  expect_rc 0
+  expect_output "external database (db.example.com): use your database host's own backup"
+  expect_no_output "docker exec"
+  expect_no_output "docker start"
+}
+
+# core uses the keys folder's db.password for the bundled database but falls back
+# to POSTGRES_PASSWORD when that file cannot be made (root-fallback mode, macOS
+# bind mounts), where the login keeps its first password: it is still passed,
+# and only ever by name.
+test_database_password_is_passed_by_name() {
+  new_case database-password
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_called "^docker run .* -e POSTGRES_PASSWORD( |$)"
+  expect_container_env POSTGRES_PASSWORD test-db-password
+  expect_not_called "test-db-password"
+}
+
+# --- going back below v3.13 ---------------------------------------------------
+# v3.13 re-seals stored values and changes the database login, so an older image
+# cannot start on its data until core's prepare-rollback has undone that. The
+# script runs `docker exec payram /payram prepare-rollback` itself, before
+# anything is stopped, and goes on only when it exits 0.
+
+# A running v3.13 container going to an older image: prepare-rollback runs after
+# the older image is downloaded and before the container is stopped.
+test_downgrade_prepares_the_rollback_first() {
+  new_case downgrade-prepare
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_called '^docker exec payram /payram prepare-rollback$'
+  expect_order '^docker pull payramapp/payram:3.12.0' '/payram prepare-rollback'
+  expect_order '/payram prepare-rollback' '^docker stop'
+  expect_not_called 'cancel-rollback'
+  expect_container "$V312" running
+  expect_no_output "payram prepare-rollback' first"
+}
+
+# Refused (exit 2, nothing changed): the update stops with core's reason, nothing
+# is stopped or removed, and there is nothing to cancel.
+test_downgrade_refused_by_prepare_rollback_changes_nothing() {
+  new_case downgrade-refused
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=2 FAKE_PREPARE_JSON='{"ok":false,"changed":false,"error":"2 payouts are still in flight"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "2 payouts are still in flight"
+  expect_not_called '^docker (stop|rm|run) '
+  expect_not_called 'cancel-rollback'
+  expect_container "$V313" running
+}
+
+# A partial prepare (exit 3) leaves the rollback lock on a container that is
+# still up, with some programs stopped: the lock is cancelled while it can still
+# be reached, PayRam is restarted so every program starts again, the script waits
+# for it to answer and says what happened. Nothing is stopped or replaced for the
+# older version.
+test_downgrade_partial_prepare_is_cancelled_and_restarted() {
+  new_case downgrade-partial
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=3 FAKE_PREPARE_JSON='{"ok":false,"changed":true,"error":"stopped 2 of 5 programs"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "stopped 2 of 5 programs"
+  expect_called '^docker exec payram /payram cancel-rollback$'
+  expect_order '/payram prepare-rollback' '/payram cancel-rollback'
+  expect_order '/payram cancel-rollback' '^docker restart payram'
+  expect_not_called '^docker (stop|rm|run|start) '
+  if [[ -e "$STATE/container/prepared" ]]; then fail "the rollback lock is still on the container"; else pass; fi
+  expect_container "$V313" running
+  expect_output "PayRam is running again on the newer version"
+  expect_no_output "if it does not, restart it"
+}
+
+# A prepared container that is stopped exits at once when started, and its
+# cancel-rollback cannot run: it is replaced from the same image and spec (ports,
+# settings), never `docker start`ed or restarted.
+test_downgrade_partial_prepare_of_a_stopped_container_is_replaced() {
+  new_case downgrade-partial-stopped
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_STOPS=1 FAKE_PREPARE_EXIT=3 FAKE_PREPARE_JSON='{"ok":false,"changed":true,"error":"failed after the commit"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called '^docker (start|restart) '
+  expect_called '^docker rm '
+  expect_called "^docker run .*payramapp/payram:3.13.0"
+  expect_not_called "^docker run .*payramapp/payram:3.12.0"
+  expect_container "$V313" running
+  expect_ports "$WEB_PORTS"
+  if [[ -e "$STATE/container/prepared" ]]; then fail "the new container carries the rollback lock"; else pass; fi
+  expect_output "replaced"
+}
+
+# A restart that fails after a successful cancel is followed by a replacement.
+test_downgrade_failed_restart_after_cancel_is_replaced() {
+  new_case downgrade-partial-restart-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_RESTART_FAIL=1 FAKE_PREPARE_EXIT=3 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_called '^docker restart payram'
+  expect_called "^docker run .*payramapp/payram:3.13.0"
+  expect_container "$V313" running
+}
+
+# When cancel-rollback fails too and the container is up, the merchant gets the exact commands.
+test_downgrade_failed_cancel_prints_the_commands() {
+  new_case downgrade-cancel-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=3 FAKE_CANCEL_EXIT=1 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "docker exec payram /payram cancel-rollback"
+  expect_not_called '^docker (stop|rm|run|restart|start) '
+}
+
+# prepare-rollback that exits 3 (partly done) or 124 (killed by a timeout) with no
+# parseable JSON line says nothing about what it changed: the exit status alone
+# counts as "changed", so the lock is cancelled and PayRam restarted. The same
+# garbage with an exit status that means "could not run" (1) cancels nothing.
+test_downgrade_prepare_without_json_is_judged_by_its_exit_status() {
+  local rc
+  for rc in 3 124; do
+    new_case "downgrade-no-json-exit-$rc"
+    write_config 3.13.0 "$WEB_PORTS"
+    add_key_file "$KEY" marker
+    add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+    FAKE_PREPARE_EXIT=$rc FAKE_PREPARE_JSON='killed: no json here' run_update "1\n\n" 3.12.0
+    expect_rc 1
+    expect_called '^docker exec payram /payram cancel-rollback$'
+    expect_order '/payram cancel-rollback' '^docker restart payram'
+    expect_not_called '^docker (stop|rm|run|start) '
+    expect_container "$V313" running
+    expect_output "no reason given"
+  done
+
+  new_case downgrade-no-json-exit-1
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=1 FAKE_PREPARE_JSON='killed: no json here' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called 'cancel-rollback'
+  expect_not_called '^docker (stop|rm|run|restart|start) '
+}
+
+# Where nothing can have changed (an exit status that means "could not run"),
+# there is nothing to cancel.
+test_downgrade_prepare_that_could_not_run_is_not_cancelled() {
+  new_case downgrade-not-run
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_PREPARE_EXIT=1 FAKE_PREPARE_JSON='{"ok":false,"changed":false,"error":"the database cannot be opened"}' run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_output "the database cannot be opened"
+  expect_not_called 'cancel-rollback'
+  expect_not_called '^docker (stop|rm|run) '
+}
+
+# No prepare-rollback unless a v3.13+ container is running and the target is
+# known to be older: a stale marker on a running 3.12, a newer target, an
+# unknown target and a stopped container all skip it.
+test_prepare_rollback_only_for_a_running_v313_going_below_it() {
+  new_case prepare-skip-stale-marker
+  write_config 3.12.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  run_update "1\n\n" 3.12.1
+  expect_rc 0
+  expect_not_called 'prepare-rollback'
+
+  new_case prepare-skip-newer-target
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" 3.13.1
+  expect_rc 0
+  expect_not_called 'prepare-rollback'
+
+  new_case prepare-skip-unknown-target
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" main
+  expect_not_called 'prepare-rollback'
+
+  new_case prepare-skip-stopped-container
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS" stopped; add_image "$V313"; add_image_version "$V313" 3.13.0
+  run_update "1\n\n" 3.12.0
+  expect_not_called 'prepare-rollback'
+  expect_output "is not running"
+}
+
+# An install tagged `latest` is judged by the label of the image it runs, read
+# before the download moves the tag.
+test_prepare_rollback_reads_the_running_image_label() {
+  new_case prepare-latest-label
+  write_config latest "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "payramapp/payram:latest" "$WEB_PORTS"; add_image "payramapp/payram:latest"
+  add_image_version "payramapp/payram:latest" 3.13.0
+  run_update "1\n\n" 3.12.0
+  expect_rc 0
+  expect_called '^docker exec payram /payram prepare-rollback$'
+}
+
+# After a successful prepare the old container carries the rollback lock, so it
+# is never `docker start`ed again: when it cannot be removed the merchant is told
+# how to finish, and when the older image does not start, how to put the newer one back.
+test_downgrade_prepared_container_is_never_started_again() {
+  new_case downgrade-rm-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called '^docker start'
+  expect_output "docker rm -f payram"
+
+  new_case downgrade-start-fails
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  FAKE_RUN_FAIL=1 run_update "1\n\n" 3.12.0
+  expect_rc 1
+  expect_not_called '^docker start'
+  expect_output "--tag=3.13.0"
+
+  # Without a prepare, the old behaviour stays: an unremovable container is started again.
+  new_case rm-fails-without-prepare
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.1
+  expect_rc 1
+  expect_called '^docker start payram'
+}
+
+# --- the generated install key ----------------------------------------------------
+# A new key must be exactly what `openssl rand -hex 32` gives (64 hex characters).
+# Anything else (a broken or missing openssl) stops the install before a key file
+# is written. persist_install_key also refuses a value that would not round-trip
+# as one line; keys migrated from an older install keep any other format.
+
+# run_in_case_home CODE KEYSTROKES: run_setup with the key folder inside the
+# case's own home (load_configuration does the same), never the real one. $ORIGINAL_HOME is the case home.
+run_in_case_home() { run_setup "PAYRAM_CORE_DIR=\"\$ORIGINAL_HOME/.payram-core\"; $1" "$2"; }
+
+test_generated_key_is_64_hex() {
+  new_case generated-key-ok
+  run_in_case_home 'AES_KEY=""; generate_aes_key' "\n"
+  expect_rc 0
+  local key
+  key="$(cat "$(keys_dir)/install.key" 2>/dev/null)"
+  if [[ "$key" =~ ^[0-9a-f]{64}$ ]]; then pass; else fail "install.key is not 64 hex characters: ${#key} characters"; fi
+  expect_key_file_mode 400
+
+  local bad
+  for bad in "short" "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF" "$KEY-extra" "$(printf '%s\n%s' "$KEY" more)"; do
+    new_case generated-key-bad
+    BAD_KEY="$bad" run_in_case_home 'AES_KEY=""; openssl() { printf "%s" "$BAD_KEY"; }; generate_aes_key' "\n"
+    if [[ "$RC" != 0 ]]; then pass; else fail "generate_aes_key accepted '$bad'"; fi
+    if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file was written for '$bad'"; else pass; fi
+  done
+
+  new_case generated-key-openssl-missing
+  run_in_case_home 'AES_KEY=""; openssl() { return 127; }; generate_aes_key' "\n"
+  if [[ "$RC" != 0 ]]; then pass; else fail "generate_aes_key went on without openssl"; fi
+  if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file was written without openssl"; else pass; fi
+}
+
+test_persist_install_key_refuses_a_value_that_is_not_one_line() {
+  new_case persist-bad-key
+  run_in_case_home 'AES_KEY="$(printf "two\nlines")"; persist_install_key' ""
+  if [[ "$RC" != 0 ]]; then pass; else fail "a two-line key was written"; fi
+  run_in_case_home 'AES_KEY="has space"; persist_install_key' ""
+  if [[ "$RC" != 0 ]]; then pass; else fail "a key with a space was written"; fi
+  if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file exists"; else pass; fi
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

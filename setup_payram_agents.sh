@@ -43,7 +43,7 @@ Headless commands:
 	status | setup | signin | ensure-config | ensure-wallet | deploy-scw | deploy-scw-flow
 	setup-mode [merchant|operator]    Show or set the install role
 	ensure-operator-config            Fee collectors + default fees (operator)
-	ensure-api-key                    Mint/reuse the project's merchant API key (for MCP/integrations)
+	ensure-api-key                    Reuse the saved merchant API key, else create one (for MCP/integrations)
 	create-payment-link [projectId] [email] [amountUSD]
 	node-status                       Per-chain sync verdict (lagging >10m; BTC >90m) + remediation
 	node-restart <chain|worker|all>   Restart a chain's listener worker (minimal remediation)
@@ -270,6 +270,13 @@ load_tokens() {
 # Without a terminal the refusal goes to the caller, which reports it.
 two_factor_grant_file() {
 	echo "$(dirname "${TOKEN_FILE:-./x}")/two-factor-grant.env"
+}
+
+# True when a response body carries a two-factor refusal code
+# (TWO_FACTOR_CODE_REQUIRED or any other TWO_FACTOR_* code): the change needs a
+# fresh code from the authenticator app, which is not a permission problem.
+is_two_factor_refusal() {
+	echo "$1" | grep -Eq '"TWO_FACTOR_[A-Z_]+"'
 }
 
 api() {
@@ -603,21 +610,23 @@ print((str(m['id'])+'\t'+m.get('address','')) if m else '')" "$fam_id" 2>/dev/nu
 
 # Merchant API key: every server-to-server integration (and the PayRam MCP at
 # mcp.payram.com) authenticates with a per-PROJECT API key. The dashboard can
-# mint one, but agents shouldn't need a browser: reuse the project's active
-# key, else create one via the API. Saved next to the other secrets.
+# mint one, but agents shouldn't need a browser: reuse the key saved in
+# API_KEY_FILE, else create one via the API. Saved next to the other secrets.
+# A key is NEVER read back from the API: from v3.13 every read returns it
+# masked ("****abcd"), and a masked value is not a working key.
 ensure_api_key() {
 	ensure_token || return 1
 	load_tokens
 	local project_id
 	project_id=$(get_first_project_id) || return 1
-	local res key=""
-	res=$(api GET "/api/v1/external-platform/${project_id}/api-key" "" true)
-	parse_response "$res"
-	if [[ "$HTTP_CODE" == "200" ]] && command -v python3 >/dev/null 2>&1; then
-		key=$(echo "$HTTP_BODY" | python3 -c "
-import sys,json
-d=json.load(sys.stdin); d=d if isinstance(d,list) else d.get('items') or d.get('data') or []
-print(next((k['key'] for k in d if k.get('status')=='active' and k.get('key')),''))" 2>/dev/null || true)
+	local res key="" saved=""
+	if [[ -f "$API_KEY_FILE" ]]; then
+		# Read the value without sourcing the file.
+		saved=$(sed -n 's/^PAYRAM_API_KEY="\(.*\)"$/\1/p' "$API_KEY_FILE" | head -1)
+		# A masked value was saved by an earlier version of this script: not a key.
+		if [[ -n "$saved" && "$saved" != '*'* ]]; then
+			key="$saved"
+		fi
 	fi
 	if [[ -z "$key" ]]; then
 		res=$(api POST "/api/v1/external-platform/${project_id}/api-key" "{\"description\":\"Created by setup_payram_agents.sh\"}" true)
@@ -627,6 +636,10 @@ print(next((k['key'] for k in d if k.get('status')=='active' and k.get('key')),'
 			return 1
 		fi
 		key=$(echo "$HTTP_BODY" | grep -o '"key":"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+	fi
+	# A reply that carries a masked key (the server did not return the new one) is no key.
+	if [[ "$key" == '*'* ]]; then
+		key=""
 	fi
 	if [[ -z "$key" ]]; then
 		echo "Could not obtain an API key. Create one in the dashboard: Project -> API keys."
@@ -1387,7 +1400,13 @@ ensure_config() {
 			parse_response "$res"
 			case "$HTTP_CODE" in
 				200) echo "Set server URL (payram.server.url) from ${base_url}" ;;
-				403) echo "Server URL is unset and this token is not root — sign in as the root member and re-run ensure-config, or payment-link creation will fail." ; return 1 ;;
+				403)
+					if is_two_factor_refusal "$HTTP_BODY"; then
+						echo "Server URL is unset and a fresh authenticator code is required to set it — re-run ensure-config in a terminal and enter the code from your authenticator app."
+					else
+						echo "Server URL is unset and this token is not root — sign in as the root member and re-run ensure-config, or payment-link creation will fail."
+					fi
+					return 1 ;;
 				*) echo "Warning: could not set server URL (HTTP $HTTP_CODE) — payment-link creation may fail until it is set." ; return 1 ;;
 			esac
 		fi

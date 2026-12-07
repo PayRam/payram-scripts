@@ -209,7 +209,7 @@ The script automatically installs:
 
 ## 🔐 Security Features
 
-- **AES-256 Encryption**: Hot wallet and sensitive data protection
+- **AES-256 Encryption**: Hot wallet and sensitive data protection; the key lives in the keys folder (`~/.payram-core/keys`), which you must back up
 - **Secure Storage**: Configuration files with restricted permissions (600)
 - **Privilege Separation**: Root access only when necessary
 - **Database Security**: Encrypted connection strings and .pgpass files
@@ -220,12 +220,47 @@ The script automatically installs:
 ```
 /home/$USER/.payraminfo/          # Configuration directory
 ├── config.env                   # Main configuration file
-├── aes/                         # AES encryption keys
+├── aes/                         # Install key files of installs made before v3.13 (left in place, no new ones)
 └── ssl/                         # SSL certificates
 
 /home/$USER/.payram-core/         # Application data
+├── keys/                        # The keys folder: install.key (mode 0400). BACK THIS UP
 ├── db/postgres/                 # Internal database storage
 └── log/supervisord/             # Application logs
+```
+
+### 🔑 The install key and the keys folder
+
+The install key decrypts your hot wallet keys. From v3.13 it is stored in
+`~/.payram-core/keys/install.key` (mode 0400) and read by PayRam from there;
+it is no longer in the container's environment, and no file is named after it.
+
+**Back up the whole keys folder together with the database.** A database
+backup alone cannot be restored without the key, and the hot wallet cannot be
+recovered without it:
+
+```bash
+sudo tar -czf payram-keys-backup.tar.gz -C ~/.payram-core keys
+```
+
+Installs from before v3.13 are migrated by the next `--update`: the key is
+written to `keys/install.key`, which the v3.13 container adopts; it is never
+passed in the container's environment. The old `~/.payraminfo/aes/<key>` file
+is offered for secure removal once PayRam has started on the key file.
+
+### ⚙️ Optional container settings
+
+Set these in the environment of the run; they are saved in `config.env` and
+kept on every update (plain `sudo` drops the environment, so pass them with `env`):
+
+| Variable | Purpose |
+|----------|---------|
+| `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.13); `0.0.0.0` restores the earlier all-interfaces behaviour. An install that publishes port 8080 and moves from before v3.13 to v3.13 or newer keeps `0.0.0.0` automatically (a notice says so); an install already on v3.13 is never changed. Set `127.0.0.1` (or drop the 8080 mapping) to close it |
+| `PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS` | Allow webhooks to private addresses |
+| `PAYRAM_GEO_LOOKUP_URL` | IP lookup service URL |
+
+```bash
+sudo env PAYRAM_API_LISTEN=0.0.0.0 bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --update'
 ```
 
 ## 🚨 Troubleshooting
