@@ -14,6 +14,11 @@
 #                      it models core's rollback lock, so start/restart fail until
 #                      `/payram cancel-rollback` (or a new container)
 #
+# prepare-rollback and cancel-rollback exist only from core 3.14.0 (the security
+# release). In a container whose image is known to be older (label, then numeric
+# tag; 3.13.x is the Smart Bridge hotfix line) the binary does what 3.13.0 does:
+# cobra prints `Error: unknown command` on stdout and exits 0, and nothing changes.
+#
 # Failure switches: FAKE_PULL_FAIL (pulls fail, like a Docker Hub rate limit),
 # FAKE_RUN_FAIL (the container is created but cannot start, like a taken port),
 # FAKE_RESTART_FAIL (restart/start fail), FAKE_RM_FAIL (rm fails),
@@ -39,6 +44,18 @@ format_arg() {
   done
 }
 no_container() { echo "Error response from daemon: No such container: payram" >&2; exit 1; }
+# True unless the container's image is known to be older than 3.14.0.
+container_has_rollback_commands() {
+  local ref version major minor
+  ref="$(cat "$ct/image" 2>/dev/null)"
+  version="$(cat "$st/labels/$(basename "$(image_file "$ref")")" 2>/dev/null)"
+  [[ "$version" =~ ^v?[0-9]+\.[0-9]+\. ]] || { version="${ref##*:}"; }
+  version="${version#v}"
+  [[ "$version" =~ ^([0-9]+)\.([0-9]+)\. ]] || return 0
+  major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"
+  (( major > 3 || (major == 3 && minor >= 14) ))
+}
+unknown_command() { printf 'Error: unknown command "%s" for "myapp"\n' "$1"; exit 0; }
 
 case "${1:-}" in
   inspect)
@@ -163,6 +180,7 @@ case "${1:-}" in
     case "$*" in
       "exec payram /payram prepare-rollback")
         [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+        container_has_rollback_commands || unknown_command prepare-rollback
         echo "stopping programs" >&2
         rc="${FAKE_PREPARE_EXIT:-0}"
         if [[ "$rc" == 0 || "$rc" == 3 ]]; then touch "$ct/prepared"; fi
@@ -172,6 +190,7 @@ case "${1:-}" in
         exit "$rc" ;;
       "exec payram /payram cancel-rollback")
         [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+        container_has_rollback_commands || unknown_command cancel-rollback
         rc="${FAKE_CANCEL_EXIT:-0}"
         if [[ "$rc" == 0 ]]; then rm -f "$ct/prepared"; fi
         echo '{"ok":true}'

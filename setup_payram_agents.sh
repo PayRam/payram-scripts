@@ -612,7 +612,7 @@ print((str(m['id'])+'\t'+m.get('address','')) if m else '')" "$fam_id" 2>/dev/nu
 # mcp.payram.com) authenticates with a per-PROJECT API key. The dashboard can
 # mint one, but agents shouldn't need a browser: reuse the key saved in
 # API_KEY_FILE, else create one via the API. Saved next to the other secrets.
-# A key is NEVER read back from the API: from v3.13 every read returns it
+# A key is NEVER read back from the API: from v3.14 every read returns it
 # masked ("****abcd"), and a masked value is not a working key.
 ensure_api_key() {
 	ensure_token || return 1
