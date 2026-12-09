@@ -220,7 +220,7 @@ The script automatically installs:
 ```
 /home/$USER/.payraminfo/          # Configuration directory
 ├── config.env                   # Main configuration file
-├── aes/                         # Install key files of installs made before v3.13 (left in place, no new ones)
+├── aes/                         # Install key files of installs made before v3.14 (left in place, no new ones)
 └── ssl/                         # SSL certificates
 
 /home/$USER/.payram-core/         # Application data
@@ -231,7 +231,7 @@ The script automatically installs:
 
 ### 🔑 The install key and the keys folder
 
-The install key decrypts your hot wallet keys. From v3.13 it is stored in
+The install key decrypts your hot wallet keys. From v3.14 it is stored in
 `~/.payram-core/keys/install.key` (mode 0400) and read by PayRam from there;
 it is no longer in the container's environment, and no file is named after it.
 
@@ -243,8 +243,8 @@ recovered without it:
 sudo tar -czf payram-keys-backup.tar.gz -C ~/.payram-core keys
 ```
 
-Installs from before v3.13 are migrated by the next `--update`: the key is
-written to `keys/install.key`, which the v3.13 container adopts; it is never
+Installs from before v3.14 are migrated by the next `--update`: the key is
+written to `keys/install.key`, which the v3.14 container adopts; it is never
 passed in the container's environment. The old `~/.payraminfo/aes/<key>` file
 is offered for secure removal once PayRam has started on the key file.
 
@@ -255,7 +255,7 @@ kept on every update (plain `sudo` drops the environment, so pass them with `env
 
 | Variable | Purpose |
 |----------|---------|
-| `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.13); `0.0.0.0` restores the earlier all-interfaces behaviour. An install that publishes port 8080 and moves from before v3.13 to v3.13 or newer keeps `0.0.0.0` automatically (a notice says so); an install already on v3.13 is never changed. Set `127.0.0.1` (or drop the 8080 mapping) to close it |
+| `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.14); `0.0.0.0` restores the earlier all-interfaces behaviour. An install that publishes port 8080 and moves from before v3.14 to v3.14 or newer keeps `0.0.0.0` automatically (a notice says so); an install already on v3.14 is never changed. Set `127.0.0.1` (or drop the 8080 mapping) to close it |
 | `PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS` | Allow webhooks to private addresses |
 | `PAYRAM_GEO_LOOKUP_URL` | IP lookup service URL |
 

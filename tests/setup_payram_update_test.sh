@@ -109,7 +109,7 @@ set_config() { printf '%s="%s"\n' "$1" "$2" >> "$HOME_DIR/.payraminfo/config.env
 # Where the install key lives on the host (the bind mount of /root/payram).
 KEYS_REL=".payram-core/keys"
 keys_dir() { printf '%s' "$HOME_DIR/$KEYS_REL"; }
-# add_key_file KEY [marker]: a keys folder as v3.13 leaves it.
+# add_key_file KEY [marker]: a keys folder as v3.14 leaves it.
 add_key_file() {
   mkdir -p "$(keys_dir)"
   rm -f "$(keys_dir)/install.key"
@@ -119,7 +119,7 @@ add_key_file() {
 }
 # add_marker: the container has stored the key itself.
 add_marker() { mkdir -p "$(keys_dir)"; : > "$(keys_dir)/.install-key-in-file"; }
-# add_legacy_aes_file KEY: ~/.payraminfo/aes/<key> as installers before v3.13 wrote it.
+# add_legacy_aes_file KEY: ~/.payraminfo/aes/<key> as installers before v3.14 wrote it.
 add_legacy_aes_file() {
   mkdir -p "$HOME_DIR/.payraminfo/aes"
   printf 'AES_KEY=%s\n' "$1" > "$HOME_DIR/.payraminfo/aes/$1"
@@ -568,8 +568,8 @@ test_fresh_install_publishes_primary_mapping() {
   expect_order "^docker pull $CURRENT" "^docker run"
 }
 
-# --- v3.13: the install key and the optional container settings ----------------
-V313="payramapp/payram:3.13.0"
+# --- v3.14: the install key and the optional container settings ----------------
+SECURITY_IMAGE="payramapp/payram:3.14.0"
 V312="payramapp/payram:3.12.0"
 KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -579,11 +579,11 @@ KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 test_new_install_writes_key_file_and_no_aes_env() {
   local key
   new_case new-install-key-file
-  write_config 3.13.0 -
+  write_config 3.14.0 -
   set_config AES_KEY ""
   run_setup "get_payram_directories; load_configuration; PRIMARY_PORT_MAPPING='80:80 443:443'; deploy_payram_container" "\n"
   expect_rc 0
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
   key="$(cat "$(keys_dir)/install.key" 2>/dev/null)"
   if [[ "$key" =~ ^[0-9a-f]{64}$ ]]; then pass; else fail "install.key does not hold a 64-digit hex key: '$key'"; fi
   expect_key_file_mode 400
@@ -601,8 +601,8 @@ test_new_install_writes_key_file_and_no_aes_env() {
 }
 
 # An existing install keeps its key in config.env and in ~/.payraminfo/aes/<key>.
-# The first v3.13 update saves it to keys/install.key and leaves the old file
-# in place. Core adopts a key file that is already there, so a v3.13 image is
+# The first v3.14 update saves it to keys/install.key and leaves the old file
+# in place. Core adopts a key file that is already there, so a v3.14 image is
 # never handed the key: it must not end up in `docker inspect`. config.env
 # stops carrying it as soon as the key file exists.
 test_existing_install_migrates_old_key_file() {
@@ -612,9 +612,9 @@ test_existing_install_migrates_old_key_file() {
   add_legacy_aes_file "$KEY"
   add_container "$V312" "$WEB_PORTS"
   add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
   expect_key_file "$KEY"
   expect_key_file_mode 400
   if [[ "$(cat "$HOME_DIR/.payraminfo/aes/$KEY")" == "AES_KEY=$KEY" ]]; then pass; else fail "the old key file was changed"; fi
@@ -628,14 +628,14 @@ test_existing_install_migrates_old_key_file() {
 # again and config.env stops carrying it.
 test_key_is_not_passed_after_the_container_stored_it() {
   new_case key-not-passed-after-marker
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   set_config AES_KEY "$KEY"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"
-  add_image "$V313"
-  run_update "1\n\n" 3.13.1
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  add_image "$SECURITY_IMAGE"
+  run_update "1\n\n" 3.14.1
   expect_rc 0
-  expect_container "payramapp/payram:3.13.1" running
+  expect_container "payramapp/payram:3.14.1" running
   expect_not_called "AES_KEY"
   expect_no_container_env AES_KEY
   expect_config AES_KEY ""
@@ -651,7 +651,7 @@ test_key_recovered_from_old_key_file_when_config_lacks_it() {
   add_legacy_aes_file "$KEY"
   add_container "$V312" "$WEB_PORTS"
   add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
   expect_key_file "$KEY"
   expect_no_container_env AES_KEY
@@ -662,21 +662,21 @@ test_key_recovered_from_old_key_file_when_config_lacks_it() {
 # it wins, is never overwritten, and the merchant is told.
 test_key_file_wins_over_saved_key() {
   new_case key-file-wins
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   set_config AES_KEY "saved-key-that-differs"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"
-  add_image "$V313"
-  run_update "2\n\n" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  add_image "$SECURITY_IMAGE"
+  run_update "2\n\n" 3.14.0
   expect_rc 0
   expect_output "differs from"
   expect_key_file "$KEY"
   expect_no_secret_in_calls "saved-key-that-differs"
 }
 
-# An image older than v3.13 reads the key from its environment only, so it is
+# An image older than v3.14 reads the key from its environment only, so it is
 # handed over (by name) even when the key file already exists.
-test_image_older_than_v313_still_gets_the_key() {
+test_image_older_than_security_release_still_gets_the_key() {
   new_case old-image-gets-key
   write_config 3.11.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
@@ -689,18 +689,100 @@ test_image_older_than_v313_still_gets_the_key() {
   expect_no_secret_in_calls "$KEY"
 }
 
+# 3.13.x is the Smart Bridge hotfix line (3.12.0 plus one fix, released
+# 2026-12-09); the security release is 3.14.0. A 3.13 image reads the install
+# key only from its environment, has no prepare-rollback, and still listens on
+# all interfaces, so it is treated exactly like 3.12: handed AES_KEY, never sent
+# prepare-rollback or cancel-rollback, and no PAYRAM_API_LISTEN is carried.
+test_smart_bridge_hotfix_line_is_treated_as_before_the_security_release() {
+  local hotfix_image="payramapp/payram:3.13.0"
+
+  # 3.12 -> 3.13.0 (tag and label 3.13.0, as published): the key goes in.
+  new_case hotfix-3-13-from-3-12-gets-the-key
+  write_config 3.12.0 "$WEB_PORTS"
+  set_config AES_KEY "$KEY"
+  add_legacy_aes_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  add_image_version "$hotfix_image" 3.13.0
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  expect_container "$hotfix_image" running
+  expect_container_env AES_KEY "$KEY"
+  expect_no_secret_in_calls "$KEY"
+  expect_not_called '/payram (prepare|cancel)-rollback'
+  expect_no_container_env PAYRAM_API_LISTEN
+  expect_no_output "publishes port 8080"
+
+  # "latest" whose label says 3.13.0 is judged by the label, not the tag.
+  new_case hotfix-3-13-latest-by-label-gets-the-key
+  write_config 3.12.0 "$WEB_PORTS"
+  add_key_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.13.0
+  run_update "1\n\n" latest
+  expect_rc 0
+  expect_container_env AES_KEY "$KEY"
+  expect_not_called '/payram (prepare|cancel)-rollback'
+  expect_no_container_env PAYRAM_API_LISTEN
+
+  # A running 3.13 going to 3.12 or to a later 3.13 is not a step back over the
+  # security release: no prepare-rollback, even with a stale marker in keys/.
+  local target
+  for target in 3.12.0 3.13.1; do
+    new_case "hotfix-3-13-to-$target-is-not-a-rollback"
+    write_config 3.13.0 "$WEB_PORTS"
+    add_key_file "$KEY" marker
+    add_container "$hotfix_image" "$WEB_PORTS"; add_image "$hotfix_image"; add_image_version "$hotfix_image" 3.13.0
+    run_update "1\n\n" "$target"
+    expect_rc 0
+    expect_container "payramapp/payram:$target" running
+    expect_container_env AES_KEY "$KEY"
+    expect_not_called '/payram (prepare|cancel)-rollback'
+    expect_no_output "is not running"
+  done
+
+  # 3.13 -> 3.14 is the move onto the security release: no key in the
+  # environment, 8080 is carried, nothing to roll back.
+  new_case hotfix-3-13-to-security-release
+  write_config 3.13.0 "$WEB_PORTS"
+  add_key_file "$KEY"
+  add_container "$hotfix_image" "$WEB_PORTS"; add_image "$hotfix_image"; add_image_version "$hotfix_image" 3.13.0
+  run_update "1\n\n" 3.14.0
+  expect_rc 0
+  expect_container "$SECURITY_IMAGE" running
+  expect_no_container_env AES_KEY
+  expect_container_env PAYRAM_API_LISTEN 0.0.0.0
+  expect_output "publishes port 8080"
+  expect_not_called '/payram (prepare|cancel)-rollback'
+
+  # 3.14 -> 3.13.0 IS a step back: prepare-rollback runs once, in the running
+  # 3.14 container, before it is stopped, and the 3.13.0 container gets the key.
+  new_case security-release-to-hotfix-3-13-prepares-first
+  write_config 3.14.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
+  add_image_version "$hotfix_image" 3.13.0
+  run_update "1\n\n" 3.13.0
+  expect_rc 0
+  if [[ "$(grep -c -E '^docker exec payram /payram prepare-rollback$' "$STATE/calls")" == 1 ]]; then pass; else fail "prepare-rollback did not run exactly once"; fi
+  expect_order '/payram prepare-rollback' '^docker stop'
+  expect_order '/payram prepare-rollback' "^docker run .*$hotfix_image"
+  expect_container "$hotfix_image" running
+  expect_container_env AES_KEY "$KEY"
+}
+
 # The three optional settings reach the container, by name (a lookup URL can
 # carry a token), are saved in config.env, and survive the next update and the
 # SSL wizard's recreate without being set again.
 test_optional_settings_reach_the_container_and_survive_updates() {
   new_case optional-settings
   local url='https://geo.example/{ip}?token=s3cret'
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"
-  add_image "$V313"
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  add_image "$SECURITY_IMAGE"
   PAYRAM_API_LISTEN=0.0.0.0 PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS=true PAYRAM_GEO_LOOKUP_URL="$url" \
-    run_update "2\n\n" 3.13.0
+    run_update "2\n\n" 3.14.0
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
   expect_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS true
@@ -710,7 +792,7 @@ test_optional_settings_reach_the_container_and_survive_updates() {
   expect_config PAYRAM_API_LISTEN 0.0.0.0
   expect_config PAYRAM_GEO_LOOKUP_URL "$url"
   # The next update, with nothing set in the environment.
-  run_update "2\n\n" 3.13.0
+  run_update "2\n\n" 3.14.0
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
   expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
@@ -722,11 +804,11 @@ test_optional_settings_reach_the_container_and_survive_updates() {
   expect_container_env PAYRAM_GEO_LOOKUP_URL "$url"
   # Settings left out stay out: a new install gets PayRam's defaults.
   new_case optional-settings-unset
-  write_config 3.13.0 "80:80 443:443"
+  write_config 3.14.0 "80:80 443:443"
   add_key_file "$KEY" marker
-  add_container "$V313" "80:80 443:443"
-  add_image "$V313"
-  run_update "2\n\n" 3.13.0
+  add_container "$SECURITY_IMAGE" "80:80 443:443"
+  add_image "$SECURITY_IMAGE"
+  run_update "2\n\n" 3.14.0
   expect_rc 0
   expect_no_container_env PAYRAM_API_LISTEN
   expect_no_container_env PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS
@@ -738,12 +820,12 @@ test_optional_settings_reach_the_container_and_survive_updates() {
 # update) keeps it when the installer recreates it and config.env has none.
 test_optional_settings_are_kept_from_the_running_container() {
   new_case optional-settings-from-container
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
   add_container_env "PATH=/usr/bin" "PAYRAM_API_LISTEN=0.0.0.0"
-  add_image "$V313"
-  run_update "1\n\n" 3.13.1
+  add_image "$SECURITY_IMAGE"
+  run_update "1\n\n" 3.14.1
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
   expect_config PAYRAM_API_LISTEN 0.0.0.0
@@ -754,19 +836,19 @@ test_optional_settings_are_kept_from_the_running_container() {
 test_unsafe_optional_setting_is_refused_before_anything_changes() {
   local bad
   new_case unsafe-optional-setting
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"
-  add_image "$V313"
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  add_image "$SECURITY_IMAGE"
   for bad in '0.0.0.0"; touch '"$CASE_DIR"'/pwned; "' '$(touch '"$CASE_DIR"'/pwned)' 'a b'; do
-    PAYRAM_API_LISTEN="$bad" run_update "2\n\n" 3.13.0
+    PAYRAM_API_LISTEN="$bad" run_update "2\n\n" 3.14.0
     expect_rc 1
     expect_not_called "^docker (stop|rm|run|restart)"
-    expect_container "$V313" running
+    expect_container "$SECURITY_IMAGE" running
     expect_config PAYRAM_API_LISTEN "<unset>"
     if [[ -e "$CASE_DIR/pwned" ]]; then fail "a setting value was executed"; else pass; fi
   done
-  PAYRAM_GEO_LOOKUP_URL='http://x/$(id)' run_update "2\n\n" 3.13.0
+  PAYRAM_GEO_LOOKUP_URL='http://x/$(id)' run_update "2\n\n" 3.14.0
   expect_rc 1
   expect_not_called "^docker (stop|rm|run|restart)"
 }
@@ -781,7 +863,7 @@ test_no_quantum_wording() {
   fi
 }
 
-# One rule decides whether an image is older than v3.13: its version label
+# One rule decides whether an image is older than v3.14: its version label
 # first, its numeric tag second. "latest" is whatever its label says; with no
 # label and no numeric tag nothing is known, and the image is treated as old
 # (it is handed the key, so it still starts) with a warning.
@@ -789,16 +871,25 @@ test_image_version_rule_label_first_then_tag() {
   local case_name ref label tag expected out
   new_case image-version-rule
   for case_name in \
-    "latest|3.13.0|latest|NO" \
+    "latest|3.14.0|latest|NO" \
     "latest|3.12.0|latest|YES" \
-    "latest|3.13.0-arm64|latest-arm64|NO" \
+    "latest|3.14.0-arm64|latest-arm64|NO" \
     "latest|3.12.0-arm64|latest-arm64|YES" \
     "latest||latest|YES" \
-    "3.13.0||3.13.0|NO" \
+    "3.14.0||3.14.0|NO" \
     "3.12.0||3.12.0|YES" \
-    "v3.13.1||v3.13.1|NO" \
-    "3.13.0|3.12.0|3.13.0|YES" \
-    "3.12.0|3.13.0|3.12.0|NO" \
+    "v3.14.1||v3.14.1|NO" \
+    "3.14.0|3.12.0|3.14.0|YES" \
+    "3.12.0|3.14.0|3.12.0|NO" \
+    "3.13.0||3.13.0|YES" \
+    "v3.13.9||v3.13.9|YES" \
+    "latest|3.13.0|latest|YES" \
+    "latest|3.13.0-arm64|latest-arm64|YES" \
+    "3.14.0|3.13.0|3.14.0|YES" \
+    "3.13.0|3.14.0|3.13.0|NO" \
+    "3.20.0||3.20.0|NO" \
+    "4.0.0||4.0.0|NO" \
+    "3.9.0||3.9.0|YES" \
     "main||main|YES"; do
     # fields: (unused)|version label|tag|expected: does the container need AES_KEY?
     label="$(printf '%s' "$case_name" | cut -d'|' -f2)"
@@ -884,20 +975,20 @@ test_old_key_file_removal_offer() {
 # An update ends with the offer, and --yes is documented.
 test_update_offers_old_key_file_removal_and_yes_flag_is_documented() {
   new_case update-removal-offer
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_legacy_aes_file "$KEY"; add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
-  run_setup "ASSUME_YES=true; update_payram_container" "1\n\n" 3.13.1
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"
+  run_setup "ASSUME_YES=true; update_payram_container" "1\n\n" 3.14.1
   expect_rc 0
-  expect_container "payramapp/payram:3.13.1" running
+  expect_container "payramapp/payram:3.14.1" running
   expect_old_key_file "$KEY" removed
   if bash "$SETUP_SCRIPT" --help | grep -q -- "--yes"; then pass; else fail "--help does not mention --yes"; fi
 }
 
-# v3.13 binds the API to 127.0.0.1 unless PAYRAM_API_LISTEN says otherwise. An
+# v3.14 binds the API to 127.0.0.1 unless PAYRAM_API_LISTEN says otherwise. An
 # install whose container publishes 8080 would stop answering there (and the
 # update would be judged failed), so it keeps PAYRAM_API_LISTEN=0.0.0.0 with a
-# notice. Only a target image of v3.13 or newer is affected; a new install, an
+# notice. Only a target image of v3.14 or newer is affected; a new install, an
 # install that publishes no 8080, an explicit setting and an older target are
 # left alone.
 test_api_listen_is_carried_for_installs_that_publish_8080() {
@@ -905,20 +996,20 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   write_config 3.12.0 "$WEB_PORTS"
   add_key_file "$KEY"
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
   expect_config PAYRAM_API_LISTEN 0.0.0.0
   expect_output "publishes port 8080"
   # The next update keeps it without the notice being needed again.
-  run_update "1\n\n" 3.13.1
+  run_update "1\n\n" 3.14.1
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
 
   new_case api-listen-not-carried-without-8080
   write_config 3.12.0 "80:80 443:443"
   add_container "$V312" "80:80 443:443"; add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
   expect_no_container_env PAYRAM_API_LISTEN
   expect_no_output "publishes port 8080"
@@ -934,21 +1025,21 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   write_config 3.12.0 "$WEB_PORTS"
   set_config PAYRAM_API_LISTEN 127.0.0.1
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 127.0.0.1
   expect_no_output "publishes port 8080"
 
-  # An install already on v3.13 or newer is never changed: one that closed 8080
+  # An install already on v3.14 or newer is never changed: one that closed 8080
   # (or whose container lost the setting) is not reopened by a later update.
-  new_case api-listen-already-on-v313-is-never-changed
-  write_config 3.13.0 "$WEB_PORTS"
+  new_case api-listen-already-on-security-release-is-never-changed
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
-  run_update "2\n\n" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
+  run_update "2\n\n" 3.14.0
   expect_rc 0
   expect_no_container_env PAYRAM_API_LISTEN
-  run_update "1\n\n" 3.13.1
+  run_update "1\n\n" 3.14.1
   expect_rc 0
   expect_no_container_env PAYRAM_API_LISTEN
   expect_no_output "publishes port 8080"
@@ -958,7 +1049,7 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   write_config 3.12.0 "$WEB_PORTS"
   set_config PAYRAM_API_LISTEN ""
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
 
@@ -967,7 +1058,7 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   write_config 3.12.0 "$WEB_PORTS"
   set_config PAYRAM_API_LISTEN "10.0.0.5"
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 10.0.0.5
 
@@ -975,7 +1066,7 @@ test_api_listen_is_carried_for_installs_that_publish_8080() {
   new_case api-listen-latest-by-label
   write_config 3.12.0 "$WEB_PORTS"
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"
-  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.13.0
+  add_image "payramapp/payram:latest"; add_image_version "payramapp/payram:latest" 3.14.0
   run_update "1\n\n" latest
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
@@ -990,9 +1081,9 @@ test_api_listen_is_carried_for_the_fallback_port_set() {
   write_config 3.12.0 "-"
   add_key_file "$KEY"
   add_image "$V312"
-  run_update "y\n1\n\n" 3.13.0
+  run_update "y\n1\n\n" 3.14.0
   expect_rc 0
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
   expect_ports "80:80 443:443 8080:8080 8443:8443"
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
   expect_output "publishes port 8080"
@@ -1000,31 +1091,31 @@ test_api_listen_is_carried_for_the_fallback_port_set() {
 
   # The SSL wizard's recreate keeps what the install already carries and adds nothing.
   new_case api-listen-reconfigure-keeps-the-saved-value
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   set_config PAYRAM_API_LISTEN 0.0.0.0
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
   expect_rc 0
   expect_container_env PAYRAM_API_LISTEN 0.0.0.0
 
   new_case api-listen-reconfigure-adds-nothing
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
   expect_rc 0
   expect_no_container_env PAYRAM_API_LISTEN
 }
 
 # The carry rule, one for the script and the updater: PAYRAM_API_LISTEN=0.0.0.0
-# only when the OLD image is below 3.13, the NEW one is 3.13 or newer (label,
+# only when the OLD image is below 3.14, the NEW one is 3.14 or newer (label,
 # then tag), the old container published 8080, and the setting is empty.
 test_api_listen_carry_rule_table() {
   new_case api-listen-old-unknown-version
   write_config main "$WEB_PORTS"
   add_container "payramapp/payram:main" "$WEB_PORTS"; add_image "payramapp/payram:main"
-  run_update "1\n\n" 3.13.0
+  run_update "1\n\n" 3.14.0
   expect_rc 0
   expect_no_container_env PAYRAM_API_LISTEN
 
@@ -1073,29 +1164,29 @@ test_backup_hints_use_the_peer_login() {
 # and only ever by name.
 test_database_password_is_passed_by_name() {
   new_case database-password
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"
-  run_update "1\n\n" 3.13.1
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"
+  run_update "1\n\n" 3.14.1
   expect_rc 0
   expect_called "^docker run .* -e POSTGRES_PASSWORD( |$)"
   expect_container_env POSTGRES_PASSWORD test-db-password
   expect_not_called "test-db-password"
 }
 
-# --- going back below v3.13 ---------------------------------------------------
-# v3.13 re-seals stored values and changes the database login, so an older image
+# --- going back below v3.14 ---------------------------------------------------
+# v3.14 re-seals stored values and changes the database login, so an older image
 # cannot start on its data until core's prepare-rollback has undone that. The
 # script runs `docker exec payram /payram prepare-rollback` itself, before
 # anything is stopped, and goes on only when it exits 0.
 
-# A running v3.13 container going to an older image: prepare-rollback runs after
+# A running v3.14 container going to an older image: prepare-rollback runs after
 # the older image is downloaded and before the container is stopped.
 test_downgrade_prepares_the_rollback_first() {
   new_case downgrade-prepare
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   run_update "1\n\n" 3.12.0
   expect_rc 0
   expect_called '^docker exec payram /payram prepare-rollback$'
@@ -1110,15 +1201,15 @@ test_downgrade_prepares_the_rollback_first() {
 # is stopped or removed, and there is nothing to cancel.
 test_downgrade_refused_by_prepare_rollback_changes_nothing() {
   new_case downgrade-refused
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_PREPARE_EXIT=2 FAKE_PREPARE_JSON='{"ok":false,"changed":false,"error":"2 payouts are still in flight"}' run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_output "2 payouts are still in flight"
   expect_not_called '^docker (stop|rm|run) '
   expect_not_called 'cancel-rollback'
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
 }
 
 # A partial prepare (exit 3) leaves the rollback lock on a container that is
@@ -1128,9 +1219,9 @@ test_downgrade_refused_by_prepare_rollback_changes_nothing() {
 # older version.
 test_downgrade_partial_prepare_is_cancelled_and_restarted() {
   new_case downgrade-partial
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_PREPARE_EXIT=3 FAKE_PREPARE_JSON='{"ok":false,"changed":true,"error":"stopped 2 of 5 programs"}' run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_output "stopped 2 of 5 programs"
@@ -1139,7 +1230,7 @@ test_downgrade_partial_prepare_is_cancelled_and_restarted() {
   expect_order '/payram cancel-rollback' '^docker restart payram'
   expect_not_called '^docker (stop|rm|run|start) '
   if [[ -e "$STATE/container/prepared" ]]; then fail "the rollback lock is still on the container"; else pass; fi
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
   expect_output "PayRam is running again on the newer version"
   expect_no_output "if it does not, restart it"
 }
@@ -1149,16 +1240,16 @@ test_downgrade_partial_prepare_is_cancelled_and_restarted() {
 # settings), never `docker start`ed or restarted.
 test_downgrade_partial_prepare_of_a_stopped_container_is_replaced() {
   new_case downgrade-partial-stopped
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_PREPARE_STOPS=1 FAKE_PREPARE_EXIT=3 FAKE_PREPARE_JSON='{"ok":false,"changed":true,"error":"failed after the commit"}' run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_not_called '^docker (start|restart) '
   expect_called '^docker rm '
-  expect_called "^docker run .*payramapp/payram:3.13.0"
+  expect_called "^docker run .*payramapp/payram:3.14.0"
   expect_not_called "^docker run .*payramapp/payram:3.12.0"
-  expect_container "$V313" running
+  expect_container "$SECURITY_IMAGE" running
   expect_ports "$WEB_PORTS"
   if [[ -e "$STATE/container/prepared" ]]; then fail "the new container carries the rollback lock"; else pass; fi
   expect_output "replaced"
@@ -1167,22 +1258,22 @@ test_downgrade_partial_prepare_of_a_stopped_container_is_replaced() {
 # A restart that fails after a successful cancel is followed by a replacement.
 test_downgrade_failed_restart_after_cancel_is_replaced() {
   new_case downgrade-partial-restart-fails
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_RESTART_FAIL=1 FAKE_PREPARE_EXIT=3 run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_called '^docker restart payram'
-  expect_called "^docker run .*payramapp/payram:3.13.0"
-  expect_container "$V313" running
+  expect_called "^docker run .*payramapp/payram:3.14.0"
+  expect_container "$SECURITY_IMAGE" running
 }
 
 # When cancel-rollback fails too and the container is up, the merchant gets the exact commands.
 test_downgrade_failed_cancel_prints_the_commands() {
   new_case downgrade-cancel-fails
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_PREPARE_EXIT=3 FAKE_CANCEL_EXIT=1 run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_output "docker exec payram /payram cancel-rollback"
@@ -1197,22 +1288,22 @@ test_downgrade_prepare_without_json_is_judged_by_its_exit_status() {
   local rc
   for rc in 3 124; do
     new_case "downgrade-no-json-exit-$rc"
-    write_config 3.13.0 "$WEB_PORTS"
+    write_config 3.14.0 "$WEB_PORTS"
     add_key_file "$KEY" marker
-    add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+    add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
     FAKE_PREPARE_EXIT=$rc FAKE_PREPARE_JSON='killed: no json here' run_update "1\n\n" 3.12.0
     expect_rc 1
     expect_called '^docker exec payram /payram cancel-rollback$'
     expect_order '/payram cancel-rollback' '^docker restart payram'
     expect_not_called '^docker (stop|rm|run|start) '
-    expect_container "$V313" running
+    expect_container "$SECURITY_IMAGE" running
     expect_output "no reason given"
   done
 
   new_case downgrade-no-json-exit-1
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_PREPARE_EXIT=1 FAKE_PREPARE_JSON='killed: no json here' run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_not_called 'cancel-rollback'
@@ -1223,9 +1314,9 @@ test_downgrade_prepare_without_json_is_judged_by_its_exit_status() {
 # there is nothing to cancel.
 test_downgrade_prepare_that_could_not_run_is_not_cancelled() {
   new_case downgrade-not-run
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_PREPARE_EXIT=1 FAKE_PREPARE_JSON='{"ok":false,"changed":false,"error":"the database cannot be opened"}' run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_output "the database cannot be opened"
@@ -1233,10 +1324,10 @@ test_downgrade_prepare_that_could_not_run_is_not_cancelled() {
   expect_not_called '^docker (stop|rm|run) '
 }
 
-# No prepare-rollback unless a v3.13+ container is running and the target is
+# No prepare-rollback unless a v3.14+ container is running and the target is
 # known to be older: a stale marker on a running 3.12, a newer target, an
 # unknown target and a stopped container all skip it.
-test_prepare_rollback_only_for_a_running_v313_going_below_it() {
+test_prepare_rollback_only_for_a_running_security_release_going_below_it() {
   new_case prepare-skip-stale-marker
   write_config 3.12.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
@@ -1246,24 +1337,24 @@ test_prepare_rollback_only_for_a_running_v313_going_below_it() {
   expect_not_called 'prepare-rollback'
 
   new_case prepare-skip-newer-target
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
-  run_update "1\n\n" 3.13.1
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
+  run_update "1\n\n" 3.14.1
   expect_rc 0
   expect_not_called 'prepare-rollback'
 
   new_case prepare-skip-unknown-target
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   run_update "1\n\n" main
   expect_not_called 'prepare-rollback'
 
   new_case prepare-skip-stopped-container
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS" stopped; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS" stopped; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   run_update "1\n\n" 3.12.0
   expect_not_called 'prepare-rollback'
   expect_output "is not running"
@@ -1276,7 +1367,7 @@ test_prepare_rollback_reads_the_running_image_label() {
   write_config latest "$WEB_PORTS"
   add_key_file "$KEY" marker
   add_container "payramapp/payram:latest" "$WEB_PORTS"; add_image "payramapp/payram:latest"
-  add_image_version "payramapp/payram:latest" 3.13.0
+  add_image_version "payramapp/payram:latest" 3.14.0
   run_update "1\n\n" 3.12.0
   expect_rc 0
   expect_called '^docker exec payram /payram prepare-rollback$'
@@ -1287,22 +1378,22 @@ test_prepare_rollback_reads_the_running_image_label() {
 # how to finish, and when the older image does not start, how to put the newer one back.
 test_downgrade_prepared_container_is_never_started_again() {
   new_case downgrade-rm-fails
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_not_called '^docker start'
   expect_output "docker rm -f payram"
 
   new_case downgrade-start-fails
-  write_config 3.13.0 "$WEB_PORTS"
+  write_config 3.14.0 "$WEB_PORTS"
   add_key_file "$KEY" marker
-  add_container "$V313" "$WEB_PORTS"; add_image "$V313"; add_image_version "$V313" 3.13.0
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
   FAKE_RUN_FAIL=1 run_update "1\n\n" 3.12.0
   expect_rc 1
   expect_not_called '^docker start'
-  expect_output "--tag=3.13.0"
+  expect_output "--tag=3.14.0"
 
   # Without a prepare, the old behaviour stays: an unremovable container is started again.
   new_case rm-fails-without-prepare

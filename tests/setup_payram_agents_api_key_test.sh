@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests setup_payram_agents.sh ensure_api_key against a fake PayRam. From v3.13
+# Tests setup_payram_agents.sh ensure_api_key against a fake PayRam. From v3.14
 # every read of a project's API keys returns a masked value ("****abcd"), so a
 # key read from the API must never be saved as PAYRAM_API_KEY: only the saved
 # file is reused, and otherwise a new key is created. No network is touched:
@@ -84,7 +84,7 @@ expect_saved_key() { [[ "$(saved_key)" == "$1" ]] && pass || fail "saved key '$(
 expect_no_call() { grep -q -E -- "$1" "$CASE_DIR/calls" && fail "unexpected call: $(grep -E -- "$1" "$CASE_DIR/calls" | head -1)" || pass; }
 expect_call() { grep -q -E -- "$1" "$CASE_DIR/calls" && pass || fail "no call matching: $1"; }
 
-# --- The API only returns a masked key (v3.13): a new key is created, never the masked one saved ---
+# --- The API only returns a masked key (v3.14): a new key is created, never the masked one saved ---
 new_case masked_read_is_never_saved
 reply list-keys 200 '[{"key":"****abcd","status":"active"}]'
 run_ensure_api_key

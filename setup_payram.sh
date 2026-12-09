@@ -1034,7 +1034,7 @@ configure_internal_database() {
   print_color "gray" "  • Initial size: ~500MB, grows with transaction volume"
   print_color "gray" "  • Logs stored in: $PAYRAM_HOME/.payram-core/log/"
   print_color "gray" "  • The database login is created and managed by PayRam inside the container"
-  print_color "gray" "    (v3.13 and newer: a random password in the keys folder)"
+  print_color "gray" "    (v3.14 and newer: a random password in the keys folder)"
   print_color "gray" "  • Container name: payram (includes database)"
   echo
   
@@ -1596,9 +1596,9 @@ print_database_backup_hint() {
   fi
 }
 
-# --- INSTALL KEY (v3.13) ---
-# The install key (called AES_KEY before v3.13) decrypts the hot wallet keys
-# and every other sealed value in the database. From v3.13 it lives in
+# --- INSTALL KEY (v3.14) ---
+# The install key (called AES_KEY before v3.14) decrypts the hot wallet keys
+# and every other sealed value in the database. From v3.14 it lives in
 #   <data dir>/keys/install.key          ($PAYRAM_CORE_DIR/keys/install.key)
 # The data dir is bind-mounted at /root/payram, so the container reads
 # /root/payram/keys/install.key and keeps the key itself: no `-e AES_KEY` is
@@ -1607,9 +1607,9 @@ print_database_backup_hint() {
 # and MUST be backed up together with the database.
 #
 # The container adopts a key file that is already there and writes the empty
-# marker keys/.install-key-in-file. An install made before v3.13 (key in
+# marker keys/.install-key-in-file. An install made before v3.14 (key in
 # config.env or in ~/.payraminfo/aes/<key>) gets its key file from this script
-# on the first update, so a v3.13 image is never handed the key.
+# on the first update, so a v3.14 image is never handed the key.
 INSTALL_KEY_FILE_NAME="install.key"
 # --yes: answer the optional questions with their default (yes).
 ASSUME_YES=false
@@ -1630,7 +1630,7 @@ read_key_file() {
   printf '%s' "${line//[[:space:]]/}"
 }
 
-# Echo the key in a pre-v3.13 key file (~/.payraminfo/aes/<key>, one line
+# Echo the key in a pre-v3.14 key file (~/.payraminfo/aes/<key>, one line
 # "AES_KEY=<key>"); nothing when it has none.
 read_old_key_value() {
   local line="" value=""
@@ -1645,7 +1645,7 @@ read_old_key_value() {
 
 # Set AES_KEY from the key sources, in order: keys/install.key (the container
 # reads this file, so it wins), then AES_KEY saved in config.env (already
-# loaded), then the single pre-v3.13 file ~/.payraminfo/aes/<key>. Prints
+# loaded), then the single pre-v3.14 file ~/.payraminfo/aes/<key>. Prints
 # nothing and never prints the key.
 resolve_install_key() {
   local saved="${AES_KEY:-}" from_file="" f count=0 only=""
@@ -1713,8 +1713,8 @@ persist_install_key() {
 # Echo the x.y.z version of the payramapp/payram image REF (a "name:tag"
 # reference), or nothing when it cannot be told. ONE rule: the image's
 # org.opencontainers.image.version label first (set on every release image,
-# 3.10.0 to 3.12.0 checked; arm64 images carry "-arm64" after the version),
-# then a numeric tag (3.13.0, v3.13.0, 3.13.0-arm64). A tag like "latest" is
+# 3.10.0 to 3.13.0 checked; arm64 images carry "-arm64" after the version),
+# then a numeric tag (3.14.0, v3.14.0, 3.14.0-arm64). A tag like "latest" is
 # only as good as the label. The image has to be local for the label to be read.
 payram_image_version() {
   local ref="$1" label="" tag
@@ -1732,35 +1732,48 @@ payram_image_version() {
   return 0
 }
 
-# True when image REF is older than 3.13.0 (it reads the install key only from
+# True when image REF is older than 3.14.0 (it reads the install key only from
 # its environment). When the version cannot be told the image is treated as old
 # and handed the key, so it still starts, and the merchant is told.
 image_predates_key_file() {
   local ref="$1" version
   version="$(payram_image_version "$ref")"
   if [[ -z "$version" ]]; then
-    log "WARN" "Cannot tell which PayRam version $ref is (no version label, no numeric tag); treating it as older than 3.13, so the install key is passed through the container environment"
+    log "WARN" "Cannot tell which PayRam version $ref is (no version label, no numeric tag); treating it as older than 3.14, so the install key is passed through the container environment"
     return 0
   fi
-  version_predates_v313 "$version"
+  version_predates_security_release "$version"
 }
 
-# True when the x.y.z version is older than 3.13.0.
-version_predates_v313() {
-  local major="${1%%.*}" minor
-  minor="${1#*.}"; minor="${minor%%.*}"
-  (( major < 3 || (major == 3 && minor < 13) ))
+# The first core version with the security release: install key in
+# keys/install.key, new database login, prepare-rollback, API on loopback.
+# 3.13.x is the Smart Bridge hotfix line cut from 3.12.0 and has none of it.
+# Every version gate in this script compares against this one value, and
+# payram-updater uses the same one.
+SECURITY_RELEASE_VERSION="3.14.0"
+
+# True when the x.y.z version is older than SECURITY_RELEASE_VERSION.
+version_predates_security_release() {
+  local -a have want
+  local i
+  IFS=. read -r -a have <<< "$1"
+  IFS=. read -r -a want <<< "$SECURITY_RELEASE_VERSION"
+  for i in 0 1 2; do
+    (( 10#${have[i]:-0} < 10#${want[i]:-0} )) && return 0
+    (( 10#${have[i]:-0} > 10#${want[i]:-0} )) && return 1
+  done
+  return 1
 }
 
-# True when image REF is known to be v3.13 or newer (silent when it cannot be told).
-image_is_v313_or_newer() {
+# True when image REF is known to be v3.14 or newer (silent when it cannot be told).
+image_has_security_release() {
   local version
   version="$(payram_image_version "$1")"
-  [[ -n "$version" ]] && ! version_predates_v313 "$version"
+  [[ -n "$version" ]] && ! version_predates_security_release "$version"
 }
 
 # True when the container must be handed AES_KEY through its environment:
-# only an image older than v3.13, which reads nothing else. A v3.13 image
+# only an image older than v3.14, which reads nothing else. A v3.14 image
 # reads keys/install.key (persisted before the container starts), so it is
 # never handed the key: the key would stay in `docker inspect`.
 install_key_env_needed() {
@@ -1768,8 +1781,8 @@ install_key_env_needed() {
   image_predates_key_file "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
 }
 
-# --- GOING BACK BELOW v3.13 ---
-# v3.13 re-seals stored values and changes the database login, so an older image
+# --- GOING BACK BELOW v3.14 ---
+# v3.14 re-seals stored values and changes the database login, so an older image
 # cannot start on its data until core's `prepare-rollback` has undone that.
 # prepare-rollback prints one JSON line {ok, changed, error} and exits 0 (done),
 # 2 (refused, nothing changed) or 3 (partly done). Once it has changed anything,
@@ -1886,7 +1899,7 @@ shred_file() {
   rm -f "$file"
 }
 
-# Offer to remove the pre-v3.13 key files ~/.payraminfo/aes/<key>, which hold
+# Offer to remove the pre-v3.14 key files ~/.payraminfo/aes/<key>, which hold
 # the key in a second place and are named after it. Only when it is safe:
 # keys/install.key is not empty, the container has stored the key itself (the
 # marker exists), and the old file holds the same value. A file with another
@@ -2018,7 +2031,7 @@ generate_aes_key() {
 # Settings the installer hands to the container when they are set. Each is
 # optional; PayRam uses its own default when it is not passed.
 #   PAYRAM_API_LISTEN                     bind host of the API (default 127.0.0.1;
-#                                         0.0.0.0 restores the pre-v3.13 behaviour)
+#                                         0.0.0.0 restores the pre-v3.14 behaviour)
 #   PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS  allow webhooks to private addresses
 #   PAYRAM_GEO_LOOKUP_URL                 IP lookup service
 # Where a value comes from, first match wins: the environment of this run
@@ -2267,7 +2280,7 @@ PRIMARY_PORT_MAPPING=""
 # install, where PRIMARY_PORT_MAPPING is always set.
 # 5432 is left out on purpose: see DATABASE_CONTAINER_PORT below.
 # 8080 (the API) is here only for installs that already had it; a new install
-# never publishes it, and from v3.13 the API listens on loopback inside the
+# never publishes it, and from v3.14 the API listens on loopback inside the
 # container unless PAYRAM_API_LISTEN says otherwise.
 LEGACY_FALLBACK_PORTS=("80:80" "443:443" "8080:8080" "8443:8443")
 
@@ -2298,7 +2311,7 @@ publishes_database_port() {
   return 1
 }
 
-# The API's port inside the container. From v3.13 the API listens on
+# The API's port inside the container. From v3.14 the API listens on
 # 127.0.0.1 unless PAYRAM_API_LISTEN says otherwise; a published 8080 then
 # reaches nothing.
 API_CONTAINER_PORT="8080"
@@ -2332,25 +2345,25 @@ remember_previous_image_version() {
   PREVIOUS_IMAGE_VERSION="$(payram_image_version "$ref")"
 }
 
-# The one rule for the API's listen address, the same in payram-updater: v3.13
+# The one rule for the API's listen address, the same in payram-updater: v3.14
 # answers on 127.0.0.1 only unless PAYRAM_API_LISTEN says otherwise, so an install
-# that publishes 8080 would go dead when it moves to v3.13. It keeps working:
+# that publishes 8080 would go dead when it moves to v3.14. It keeps working:
 # PAYRAM_API_LISTEN=0.0.0.0 is set (with a notice) if and only if the OLD image is
-# below 3.13, the NEW image is 3.13 or newer (label, then tag), the container to
+# below 3.14, the NEW image is 3.14 or newer (label, then tag), the container to
 # be created publishes 8080, and PAYRAM_API_LISTEN is empty. An install already
-# on 3.13 or newer is never changed (one that closed 8080 stays closed), and a
+# on 3.14 or newer is never changed (one that closed 8080 stays closed), and a
 # new install publishes no 8080 and keeps the loopback default. Call it once the
 # target image is known (and, for a label, local); saving config.env keeps the
 # value from then on.
 carry_api_listen_for_published_api() {
   [[ -z "${PAYRAM_API_LISTEN:-}" ]] || return 0
-  [[ -n "$PREVIOUS_IMAGE_VERSION" ]] && version_predates_v313 "$PREVIOUS_IMAGE_VERSION" || return 0
-  image_is_v313_or_newer "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" || return 0
+  [[ -n "$PREVIOUS_IMAGE_VERSION" ]] && version_predates_security_release "$PREVIOUS_IMAGE_VERSION" || return 0
+  image_has_security_release "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" || return 0
   publishes_api_port || return 0
   PAYRAM_API_LISTEN="0.0.0.0"
   if [[ "$API_LISTEN_CARRIED" != true ]]; then
     API_LISTEN_CARRIED=true
-    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.13 otherwise answers on 127.0.0.1 only). To close it: drop the 8080 mapping or set PAYRAM_API_LISTEN=127.0.0.1 in $PAYRAM_INFO_DIR/config.env (this script keeps every port the running container publishes, so the setting is the way to close it here). The dashboard's security card shows 'API port open' for this, with the same instructions to close it."
+    log "WARN" "This install publishes port 8080, so PAYRAM_API_LISTEN=0.0.0.0 is kept (v3.14 otherwise answers on 127.0.0.1 only). To close it: drop the 8080 mapping or set PAYRAM_API_LISTEN=127.0.0.1 in $PAYRAM_INFO_DIR/config.env (this script keeps every port the running container publishes, so the setting is the way to close it here). The dashboard's security card shows 'API port open' for this, with the same instructions to close it."
   fi
 }
 
@@ -2620,7 +2633,7 @@ run_payram_container() {
   # value in docker's environment, so they never appear in `ps` (the database
   # password of an external database is one of them). AES_KEY is
   # handed over only when install_key_env_needed says so (an image older
-  # than v3.13); a v3.13 image reads keys/install.key and is never given it.
+  # than v3.14); a v3.14 image reads keys/install.key and is never given it.
   local env_args=() name
   if install_key_env_needed; then
     env_args+=(-e AES_KEY)
@@ -2644,7 +2657,7 @@ run_payram_container() {
     # keys folder's db.password) and core reads that first. POSTGRES_PASSWORD is
     # still passed: core falls back to it when the keys folder cannot be made
     # (root-fallback mode, e.g. a macOS bind mount), where the login keeps
-    # payram123, and an external database needs it. Images older than 3.13 need it too.
+    # payram123, and an external database needs it. Images older than 3.14 need it too.
     export POSTGRES_PASSWORD="$DB_PASSWORD"
     docker run -d \
       --name payram \
@@ -3064,7 +3077,7 @@ deploy_payram_container_update() {
   if [[ -z "$AES_KEY" ]]; then
     generate_aes_key || return 1
   fi
-  # An install made before v3.13 keeps its key in config.env or in
+  # An install made before v3.14 keeps its key in config.env or in
   # ~/.payraminfo/aes/: save it to keys/install.key now, before anything is
   # stopped. The old file stays where it is.
   persist_install_key || return 1
@@ -3082,15 +3095,15 @@ deploy_payram_container_update() {
 
   carry_api_listen_for_published_api
 
-  # Going below v3.13: prepare the data for the older version before anything is
-  # stopped. Only a running v3.13+ container to a target KNOWN to be older.
+  # Going below v3.14: prepare the data for the older version before anything is
+  # stopped. Only a running v3.14+ container to a target KNOWN to be older.
   target_version="$(payram_image_version "$image")"
-  if [[ -n "$target_version" ]] && version_predates_v313 "$target_version"; then
-    if [[ -n "$running_version" ]] && ! version_predates_v313 "$running_version"; then
+  if [[ -n "$target_version" ]] && version_predates_security_release "$target_version"; then
+    if [[ -n "$running_version" ]] && ! version_predates_security_release "$running_version"; then
       prepare_rollback_in_container "$running_version" "$running_ref" || return 1
       prepared=true
     elif install_key_persisted_by_core && payram_container_exists && ! payram_container_running; then
-      log "WARN" "PayRam is not running, so prepare-rollback cannot run. If it last ran v3.13 or newer, ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} cannot read its data: start the newer version, run 'docker exec payram /payram prepare-rollback', then update again."
+      log "WARN" "PayRam is not running, so prepare-rollback cannot run. If it last ran v3.14 or newer, ${IMAGE_TAG:-$DEFAULT_IMAGE_TAG} cannot read its data: start the newer version, run 'docker exec payram /payram prepare-rollback', then update again."
     fi
   fi
 
@@ -3560,7 +3573,7 @@ reset_payram_environment() {
   print_color "gray" "  • Config directory: $PAYRAM_INFO_DIR"
   [[ -d "$PAYRAM_INFO_DIR" ]] && print_color "gray" "    └─ Status: ✅ Exists ($(du -sh "$PAYRAM_INFO_DIR" 2>/dev/null | cut -f1) - will remove)" || print_color "gray" "    └─ Status: ❌ Not found"
   if [[ -d "$PAYRAM_INFO_DIR" ]]; then
-    [[ -d "$PAYRAM_INFO_DIR/aes" ]] && print_color "gray" "    └─ AES keys (before v3.13): ✅ Found (will remove)" || print_color "gray" "    └─ AES keys (before v3.13): ❌ Not found"
+    [[ -d "$PAYRAM_INFO_DIR/aes" ]] && print_color "gray" "    └─ AES keys (before v3.14): ✅ Found (will remove)" || print_color "gray" "    └─ AES keys (before v3.14): ❌ Not found"
     [[ -f "$PAYRAM_INFO_DIR/config.env" ]] && print_color "gray" "    └─ Config file: ✅ Found (will remove)" || print_color "gray" "    └─ Config file: ❌ Not found"
   fi
   echo
@@ -4419,12 +4432,12 @@ OPTIONS:
     --tag=<tag>             Specify Docker image tag (required with --update)
     --debug                 Enable debug logging
     -y, --yes               Answer the optional questions with their default (yes), e.g. removing
-                            the old key file ~/.payraminfo/aes/<key> after a v3.13 update
+                            the old key file ~/.payraminfo/aes/<key> after a v3.14 update
     -h, --help              Show this help message
 
 OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on updates):
     PAYRAM_API_LISTEN                      Bind host of the API (default 127.0.0.1; 0.0.0.0 restores
-                                           the pre-v3.13 all-interfaces behaviour)
+                                           the pre-v3.14 all-interfaces behaviour)
     PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS   Allow webhooks to private addresses
     PAYRAM_GEO_LOOKUP_URL                  IP lookup service URL
     Plain sudo drops these; pass them through env, for example:
@@ -4436,7 +4449,7 @@ THE INSTALL KEY:
     environment. Back up the whole keys folder together with the database:
     without the key, the hot wallet cannot be recovered.
       sudo tar -czf payram-keys-backup.tar.gz -C ~/.payram-core keys
-    Installs from before v3.13 are migrated on the next --update; no new
+    Installs from before v3.14 are migrated on the next --update; no new
     ~/.payraminfo/aes/<key> files are created.
 
 
