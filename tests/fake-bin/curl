@@ -1,10 +1,27 @@
 #!/bin/bash
 # Stand-in for curl, used by the tests in this directory: answers the Docker
-# Hub tag lookups setup_payram.sh makes and fails every other request, so no
-# test reaches the network. Each call is appended to $FAKE_DOCKER_STATE/calls.
+# Hub tag lookups setup_payram.sh makes and the updater script download, and
+# fails every other request, so no test reaches the network. The updater
+# script it hands out only records "updater install" in the calls file; set
+# FAKE_UPDATER_DOWNLOAD_FAIL or FAKE_UPDATER_INSTALL_FAIL to make either step
+# fail. Each call is appended to $FAKE_DOCKER_STATE/calls.
 [[ -n "${FAKE_DOCKER_STATE:-}" ]] && echo "curl $*" >> "$FAKE_DOCKER_STATE/calls"
+out=""
+prev=""
+for a in "$@"; do
+  [[ "$prev" == "-o" ]] && out="$a"
+  prev="$a"
+done
 for a in "$@"; do
   case "$a" in
+    *raw.githubusercontent.com/PayRam/payram-updates/*/setup_payram_updater.sh)
+      [[ -n "${FAKE_UPDATER_DOWNLOAD_FAIL:-}" ]] && exit 22
+      # shellcheck disable=SC2016 # the lines are the script's own text
+      printf '%s\n' '#!/bin/bash' \
+        '[[ -n "${FAKE_DOCKER_STATE:-}" ]] && echo "updater install" >> "$FAKE_DOCKER_STATE/calls"' \
+        '[[ -z "${FAKE_UPDATER_INSTALL_FAIL:-}" ]] && exit 0' \
+        'echo "ERROR: the fake updater install failed" >&2; exit 1' > "${out:-/dev/stdout}"
+      exit 0 ;;
     *registry.hub.docker.com/v2/repositories/payramapp/payram/tags/\?page_size*)
       echo '{"results":[{"name":"3.10.0"},{"name":"3.8.0"}]}'; exit 0 ;;
     *registry.hub.docker.com/v2/repositories/payramapp/payram/tags/*)

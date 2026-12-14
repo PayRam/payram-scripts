@@ -3039,7 +3039,7 @@ update_payram_container() {
       log "INFO" "Same version selected — restarting container without re-pulling..."
       restart_payram_container || return 1
       log "SUCCESS" "PayRam restarted on $IMAGE_TAG"
-      install_payram_updater
+      install_updater_or_warn
       return 0
     fi
     if payram_container_exists && publishes_database_port; then
@@ -3150,7 +3150,7 @@ deploy_payram_container_update() {
     fi
 
     # Install/update the updater service for existing deployments
-    install_payram_updater
+    install_updater_or_warn
 
     return 0
   else
@@ -4159,7 +4159,9 @@ display_welcome_banner() {
   sleep 3
 }
 
-# Install PayRam Updater after successful PayRam deployment
+# Installs or updates the PayRam Updater service. Returns non-zero when it
+# could not, after printing the command that installs it by hand; the caller
+# decides whether that stops the run.
 install_payram_updater() {
   echo
   print_color "blue" "🔄 Installing PayRam Updater..."
@@ -4167,8 +4169,10 @@ install_payram_updater() {
   local updater_script_url="https://raw.githubusercontent.com/PayRam/payram-updates/main/setup_payram_updater.sh"
 
   if ! command -v curl >/dev/null 2>&1; then
-    print_color "yellow" "   ⚠️  curl not found — skipping updater installation"
-    return 0
+    print_color "yellow" "   ⚠️  curl not found, so the updater cannot be downloaded. Install curl, then:"
+    print_color "gray" "   curl -fsSL $updater_script_url | sudo bash"
+    echo
+    return 1
   fi
 
   local updater_tmp
@@ -4181,24 +4185,41 @@ install_payram_updater() {
     print_color "yellow" "   ⚠️  Download failed. Install manually:"
     print_color "gray" "   curl -fsSL $updater_script_url | sudo bash"
     echo
-    return 0
+    return 1
   fi
 
   print_color "gray" "   Installing..."
+  # The installer's own output is kept aside and shown only when it fails.
+  local updater_log
+  updater_log="$(mktemp)"
   local enable_svc="true"
   if [[ "$OS_FAMILY" == "macos" || "$(uname -s)" == "Darwin" ]]; then
     enable_svc="false"
   fi
   if FORCE_REINSTALL=true QUIET=true ENABLE_SERVICE="$enable_svc" INIT_FLAGS="--no-autoupdate" \
-      bash "$updater_tmp" >/dev/null 2>&1; then
-    rm -f "$updater_tmp"
+      bash "$updater_tmp" >"$updater_log" 2>&1; then
+    rm -f "$updater_tmp" "$updater_log"
     print_color "green" "   ✅ PayRam Updater installed"
   else
     rm -f "$updater_tmp"
-    print_color "yellow" "   ⚠️  Updater installation failed. Install manually:"
+    print_color "yellow" "   ⚠️  Updater installation failed. Its last lines:"
+    tail -n 15 "$updater_log" | sed 's/^/      /'
+    rm -f "$updater_log"
+    print_color "yellow" "   Install manually:"
     print_color "gray" "   curl -fsSL $updater_script_url | sudo bash"
+    echo
+    return 1
   fi
   echo
+}
+
+# install_updater_or_warn: after an update, PayRam is already running on the
+# new version and an older updater keeps updating it, so a failed updater
+# install is a warning (with the command to run) and the update still succeeds.
+install_updater_or_warn() {
+  install_payram_updater && return 0
+  log "WARN" "PayRam is updated, but the latest PayRam Updater could not be installed. Dashboard updates keep working with the current one; install the latest with the command above."
+  return 0
 }
 
 # Success completion banner
@@ -4837,11 +4858,18 @@ main() {
     # Display access URLs with both local and public options
     display_access_urls
 
-    # Install the updater service
-    install_payram_updater
+    # Install the updater service. Without it dashboard updates do not work,
+    # so a failure ends the run non-zero, after the notices below.
+    local updater_installed=true
+    install_payram_updater || updater_installed=false
 
     # Show firewall notice with AI prompt
     display_firewall_notice
+
+    if [[ "$updater_installed" != true ]]; then
+      log "ERROR" "PayRam is running, but the PayRam Updater is not installed. Install it with the command above; until then, updates from the dashboard do not work."
+      exit 1
+    fi
   else
     log "ERROR" "PayRam setup failed"
     log "INFO" "Check logs at: $LOG_FILE"

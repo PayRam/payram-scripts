@@ -1404,6 +1404,62 @@ test_downgrade_prepared_container_is_never_started_again() {
   expect_called '^docker start payram'
 }
 
+# --- the updater after an update -------------------------------------------------
+# An update installs the latest updater once PayRam runs the new version. An
+# older updater keeps updating PayRam (v3.14 serves its backups too: owner,
+# 2026-12-12), so a failed install is a warning with the command to run, on
+# every target, and never undoes the update.
+test_updater_install_after_an_update_never_fails_it() {
+  new_case updater-after-update
+  write_config 3.12.0 "$WEB_PORTS"
+  add_key_file "$KEY"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  run_update "1\n\n" 3.14.0
+  expect_rc 0
+  expect_order '^docker run' '^updater install'
+  expect_container "$SECURITY_IMAGE" running
+  if [[ "$(grep -c '^updater install' "$STATE/calls")" == 1 ]]; then pass; else fail "the updater was not installed exactly once"; fi
+
+  local how
+  for how in FAKE_UPDATER_DOWNLOAD_FAIL FAKE_UPDATER_INSTALL_FAIL; do
+    new_case "updater-after-update-$how"
+    write_config 3.12.0 "$WEB_PORTS"
+    add_key_file "$KEY"
+    add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+    export "$how=1"
+    run_update "1\n\n" 3.14.0
+    unset "$how"
+    expect_rc 0
+    expect_container "$SECURITY_IMAGE" running
+    expect_output "Dashboard updates keep working with the current one"
+    expect_output "curl -fsSL https://raw.githubusercontent.com/PayRam/payram-updates/main/setup_payram_updater.sh | sudo bash"
+    # The installer's own reason is shown, not thrown away.
+    [[ "$how" == FAKE_UPDATER_INSTALL_FAIL ]] && expect_output "ERROR: the fake updater install failed"
+  done
+
+  # Same version: the restart happens, the failed install only warns.
+  new_case updater-after-update-same-version
+  write_config 3.14.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"; add_image "$SECURITY_IMAGE"; add_image_version "$SECURITY_IMAGE" 3.14.0
+  FAKE_UPDATER_INSTALL_FAIL=1 run_update "2\n\n" 3.14.0
+  expect_rc 0
+  expect_called '^docker restart payram'
+  expect_output "Dashboard updates keep working with the current one"
+}
+
+# A fresh install whose updater cannot be installed ends non-zero, with the
+# command to install it, after PayRam itself is up.
+test_fresh_install_fails_loudly_without_the_updater() {
+  local main_body
+  main_body="$(sed -n '/^main() {/,/^}/p' "$SETUP_SCRIPT")"
+  if grep -q 'install_payram_updater || updater_installed=false' <<<"$main_body"; then pass; else fail "main does not record a failed updater install"; fi
+  if grep -q 'PayRam Updater is not installed' <<<"$main_body" && grep -q 'exit 1' <<<"$main_body"; then pass; else fail "main does not end non-zero without the updater"; fi
+  local fn
+  fn="$(sed -n '/^install_payram_updater() {/,/^}/p' "$SETUP_SCRIPT")"
+  if grep -q 'return 0' <<<"$fn"; then fail "install_payram_updater still reports success on a failure path"; else pass; fi
+}
+
 # --- the generated install key ----------------------------------------------------
 # A new key must be exactly what `openssl rand -hex 32` gives (64 hex characters).
 # Anything else (a broken or missing openssl) stops the install before a key file
