@@ -609,7 +609,7 @@ print((str(m['id'])+'\t'+m.get('address','')) if m else '')" "$fam_id" 2>/dev/nu
 }
 
 # Merchant API key: every server-to-server integration (and the PayRam MCP at
-# mcp.payram.com) authenticates with a per-PROJECT API key. The dashboard can
+# payram.com/mcp) authenticates with a per-PROJECT API key. The dashboard can
 # mint one, but agents shouldn't need a browser: reuse the key saved in
 # API_KEY_FILE, else create one via the API. Saved next to the other secrets.
 # A key is NEVER read back from the API: from v3.14 every read returns it
@@ -2756,10 +2756,10 @@ flow_main() {
 	echo "  - More payment links anytime:  $0 create-payment-link"
 	if [[ -f "$API_KEY_FILE" ]]; then
 		echo "  - Integrate into your app: credentials saved at $API_KEY_FILE"
-		echo "    Connect the PayRam MCP (https://mcp.payram.com/mcp) and it can generate"
+		echo "    Connect the PayRam MCP (https://payram.com/mcp) and it can generate"
 		echo "    routes/webhooks for your stack using PAYRAM_BASE_URL + PAYRAM_API_KEY."
 	else
-		echo "  - Integrate into your app: $0 ensure-api-key   (then connect mcp.payram.com)"
+		echo "  - Integrate into your app: $0 ensure-api-key   (then connect payram.com/mcp)"
 	fi
 	echo ""
 	echo "Thank you for self-hosting PayRam. You now run payment rails that no"
