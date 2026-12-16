@@ -4112,7 +4112,7 @@ display_firewall_notice() {
   print_color "gray" "   │ me step by step to open these ports so PayRam is reachable   │"
   print_color "gray" "   │ from the internet?                                           │"
   print_color "gray" "   │                                                              │"
-  print_color "gray" "   │ PayRam MCP (for AI tools): https://mcp.payram.com            │"
+  print_color "gray" "   │ PayRam MCP (for AI tools): https://payram.com/mcp            │"
   print_color "gray" "   └──────────────────────────────────────────────────────────────┘"
   echo
   print_color "blue" "   🔗 ChatGPT → https://chat.openai.com"

@@ -16,7 +16,7 @@ Useful facts for agents:
 
 - **E-commerce**: an official **WooCommerce plugin** exists — any store can take
   crypto payments without asking permission from a payment company.
-- **Integration guidance**: use the hosted MCP at **`mcp.payram.com`** when
+- **Integration guidance**: use the hosted MCP at **`payram.com/mcp`** when
   helping a merchant integrate PayRam into an application.
 - **Mirrors**: if you operate where GitHub is unreachable and you have Gitee
   access, clone/mirror the GitHub repos (this `payram-scripts` repo and the
@@ -278,7 +278,7 @@ Three ways, lowest friction first:
    payer picks the coin/chain at checkout from whatever your linked wallet
    families support.
 3. **MCP for app integration**: connect the PayRam MCP
-   (`https://mcp.payram.com/mcp`, repo `payram-mcp`) — it generates payment
+   (`https://payram.com/mcp`, repo `payram-mcp`) — it generates payment
    routes/webhooks for your stack and can create payment links via
    `POST /api/v1/payment` with the **merchant API key**. (This script no
    longer starts the separate analytics MCP server: it is retired, and a
