@@ -1772,6 +1772,17 @@ image_has_security_release() {
   [[ -n "$version" ]] && ! version_predates_security_release "$version"
 }
 
+# Said before the merchant confirms an update from a version older than v3.14 to
+# v3.14 or newer: core ends the payouts that were not sent yet (seal-payouts).
+# A target whose version cannot be told (latest) counts as newer.
+warn_waiting_payouts_end_at_update() {
+  local running="$1" target
+  target="$(payram_image_version "payramapp/payram:$IMAGE_TAG")"
+  [[ -n "$running" ]] && version_predates_security_release "$running" || return 0
+  [[ -n "$target" ]] && version_predates_security_release "$target" && return 0
+  log "WARN" "Payouts still waiting are not carried over to PayRam $SECURITY_RELEASE_VERSION: they are marked failed without being sent, and you create them again after the update. Payouts already sent are not affected."
+}
+
 # True when the container must be handed AES_KEY through its environment:
 # only an image older than v3.14, which reads nothing else. A v3.14 image
 # reads keys/install.key (persisted before the container starts), so it is
@@ -3024,6 +3035,7 @@ update_payram_container() {
   log "INFO" "  Network: $NETWORK_TYPE"
   log "INFO" "  Server: $SERVER"
   log "INFO" "  Database: $DB_HOST:$DB_PORT/$DB_NAME"
+  warn_waiting_payouts_end_at_update "$(running_payram_version)"
   
   read -e -p "Press [Enter] to proceed with update..."
 

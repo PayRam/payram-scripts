@@ -1324,6 +1324,25 @@ test_downgrade_prepare_that_could_not_run_is_not_cancelled() {
   expect_not_called '^docker (stop|rm|run) '
 }
 
+# Core ends the payouts that were not sent when it goes from below v3.14 to v3.14 or
+# newer: the merchant is told before confirming, and only then.
+test_waiting_payouts_warning_only_when_crossing_the_security_release() {
+  local name from to expected
+  for name in "cross 3.13.0 3.14.0 yes" "cross-unknown 3.13.0 latest yes" "below 3.12.0 3.13.0 no" "above 3.14.0 3.14.1 no"; do
+    read -r name from to expected <<< "$name"
+    new_case "payout-warning-$name"
+    write_config "$from" "$WEB_PORTS"
+    add_key_file "$KEY" marker
+    add_container "payramapp/payram:$from" "$WEB_PORTS"; add_image "payramapp/payram:$from"; add_image_version "payramapp/payram:$from" "$from"
+    run_update "1\n\n" "$to"
+    if [[ "$expected" == yes ]]; then
+      expect_output "Payouts still waiting are not carried over"
+    else
+      expect_no_output "Payouts still waiting are not carried over"
+    fi
+  done
+}
+
 # No prepare-rollback unless a v3.14+ container is running and the target is
 # known to be older: a stale marker on a running 3.12, a newer target, an
 # unknown target and a stopped container all skip it.
