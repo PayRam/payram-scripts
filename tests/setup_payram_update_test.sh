@@ -82,6 +82,8 @@ add_image() {
 # write_config IMAGE_TAG RETAINED_PORTS: config.env as setup_payram.sh writes it.
 # RETAINED_PORTS "-" leaves the line out, like an install made before June 2026.
 write_config() {
+  mkdir -p "$HOME_DIR/.payram-core/db/postgres"
+  echo 17 > "$HOME_DIR/.payram-core/db/postgres/PG_VERSION"
   {
     echo "IMAGE_TAG=\"$1\""
     echo 'NETWORK_TYPE="mainnet"'
@@ -370,7 +372,7 @@ test_same_version_pulls_missing_image_first() {
   add_container "$CURRENT" "$LEGACY_PORTS"
   run_update "2\n\n" 3.11.0
   expect_rc 0
-  expect_order "^docker pull $CURRENT" "^docker stop payram"
+  expect_order "^docker pull $CURRENT" "^docker stop .*payram"
   expect_order "^docker pull $CURRENT" "^docker rm"
   expect_container "$CURRENT" running
   expect_ports "$WEB_PORTS"
@@ -488,7 +490,7 @@ test_version_update_pulls_first_then_cleans() {
   add_image "$OLD"
   run_update "1\n\n" 3.11.0
   expect_rc 0
-  expect_order "^docker pull $NEXT" "^docker stop payram"
+  expect_order "^docker pull $NEXT" "^docker stop .*payram"
   expect_container "$NEXT" running
   expect_ports "$WEB_PORTS"
   expect_config IMAGE_TAG 3.11.0
@@ -1415,8 +1417,10 @@ test_downgrade_prepared_container_is_never_started_again() {
   expect_output "--tag=3.14.0"
 
   # Without a prepare, the old behaviour stays: an unremovable container is started again.
+  # (macOS: elsewhere a version update sets the old container aside instead.)
   new_case rm-fails-without-prepare
   write_config 3.12.0 "$WEB_PORTS"
+  set_config OS_FAMILY macos
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
   FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.1
   expect_rc 1
@@ -1519,6 +1523,154 @@ test_persist_install_key_refuses_a_value_that_is_not_one_line() {
   run_in_case_home 'AES_KEY="has space"; persist_install_key' ""
   if [[ "$RC" != 0 ]]; then pass; else fail "a key with a space was written"; fi
   if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file exists"; else pass; fi
+}
+
+# --- backup and way back ---------------------------------------------------------
+# A version update copies the stopped PayRam's data, sets the old container aside and
+# keeps the new version only if it answers. Every other way out puts the version and
+# the data that were there before back. Reported 2026-12-17: an install whose
+# database could not be exported within the updater's limit had no way to update.
+
+db_file() { printf '%s' "$HOME_DIR/.payram-core/db/postgres/payments"; }
+backups() { ls -d "$HOME_DIR/.payram-backups"/*/ 2>/dev/null; }
+expect_db() { if [[ "$(cat "$(db_file)")" == "$1" ]]; then pass; else fail "database is '$(cat "$(db_file)")', expected '$1'"; fi; }
+expect_no_previous() { if [[ -d "$STATE/previous" ]]; then fail "payram-previous is left behind"; else pass; fi; }
+# new_update_case NAME: PayRam 3.12.0 running, with data.
+new_update_case() {
+  new_case "$1"
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  echo "my payments" > "$(db_file)"
+  mkdir -p "$HOME_DIR/.payram-core/log"; echo "log line" > "$HOME_DIR/.payram-core/log/app.log"
+}
+# expect_back_on_312: the old version runs again with its data and settings.
+expect_back_on_312() {
+  expect_rc 1
+  expect_container "$V312" running
+  expect_db "my payments"
+  expect_config IMAGE_TAG 3.12.0
+  expect_ports "$WEB_PORTS"
+  expect_image "$V312"
+  expect_no_previous
+  expect_output "PayRam is running again on the version it had before"
+}
+
+test_version_update_backs_up_then_updates() {
+  new_update_case backup-then-update
+  mkdir -p "$HOME_DIR/.payram-backups/20260101-000000" "$HOME_DIR/.payram-backups/my-own-folder"
+  touch "$HOME_DIR/.payram-backups/20260101-000000/config.env"
+  FAKE_RUN_WRITES="$(db_file)" run_setup "ASSUME_YES=true; update_payram_container" "" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+  expect_order '^docker pull' '^docker stop -t 120 payram'
+  expect_order '^docker stop' '^docker rename payram payram-previous'
+  expect_order '^docker rename' '^docker run'
+  expect_order '^docker run' '^docker rm payram-previous$'
+  expect_not_called '^docker exec payram .*pg_dump'
+  expect_no_previous
+  local backup; backup="$(backups | grep -v -e 20260101 -e my-own-folder)"
+  if [[ "$(cat "$backup/data/db/postgres/payments")" == "my payments" ]]; then pass; else fail "the backup lacks the database"; fi
+  if [[ -s "$backup/data/keys/install.key" && -f "$backup/config.env" ]]; then pass; else fail "the backup lacks the key or config.env"; fi
+  if [[ -e "$backup/data/log" ]]; then fail "the backup has the logs"; else pass; fi
+  if [[ "$(file_mode "$backup")" == 700 ]]; then pass; else fail "the backup folder is readable by others"; fi
+  if [[ -e "$HOME_DIR/.payram-backups/20260101-000000" ]]; then fail "the earlier backup is still there"; else pass; fi
+  if [[ -d "$HOME_DIR/.payram-backups/my-own-folder" ]]; then pass; else fail "a folder this script did not make was removed"; fi
+}
+
+test_version_update_goes_back_when_the_new_version_never_answers() {
+  new_update_case back-never-answers
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_update "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_output "failed-version.log"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "the failed version's data was not kept"; fi
+  # The next try starts clean and works.
+  run_update "1\n\n" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+  expect_no_previous
+}
+
+test_version_update_goes_back_when_the_new_container_cannot_start() {
+  new_update_case back-run-fails
+  FAKE_RUN_FAIL=1 run_update "1\n\n" 3.14.0
+  expect_back_on_312
+}
+
+# A database kept on another disk through a link: the backup holds the files, not the link.
+test_version_update_backs_up_a_linked_database() {
+  new_update_case backup-linked-database
+  mv "$HOME_DIR/.payram-core/db" "$CASE_DIR/other-disk"; ln -s "$CASE_DIR/other-disk" "$HOME_DIR/.payram-core/db"
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_update "1\\n\\n" 3.14.0
+  expect_back_on_312
+}
+
+test_version_update_without_room_for_a_backup_changes_nothing() {
+  new_update_case backup-no-room
+  FAKE_DF_FREE_KB=1048576 run_setup 'check_disk_space_requirements() { :; }; check_disk_space_requirements_silent() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "Not enough free space for a backup"
+  expect_not_called '^docker stop'
+  expect_container "$V312" running
+  if [[ -n "$(backups)" ]]; then fail "an empty backup is left behind"; else pass; fi
+}
+
+test_version_update_goes_back_when_the_copy_fails() {
+  new_update_case back-copy-fails
+  echo secret > "$HOME_DIR/.payram-core/db/postgres/unreadable"; chmod 000 "$HOME_DIR/.payram-core/db/postgres/unreadable"
+  run_update "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_not_called '^docker rename'
+  if [[ -n "$(backups)" ]]; then fail "half a backup is left behind"; else pass; fi
+}
+
+test_version_update_goes_back_when_interrupted() {
+  local signal
+  for signal in INT TERM HUP; do
+    new_update_case "back-interrupted-$signal"
+    run_setup "copy_data_folder() { kill -$signal \$\$; }; update_payram_container" "1\n\n" 3.14.0
+    if [[ "$RC" != 0 ]]; then pass; else fail "exit status 0 after $signal"; fi
+    expect_container "$V312" running
+    expect_db "my payments"
+    expect_no_previous
+  done
+}
+
+test_version_update_exports_an_external_database() {
+  new_update_case external-export
+  set_config DB_HOST db.example.com
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_order '^docker exec payram sh -c .*pg_dump' '^docker stop'
+  expect_container payramapp/payram:3.14.0 running
+  if [[ "$(cat "$(backups)/database.dump")" == "the dump" ]]; then pass; else fail "no database.dump"; fi
+
+  new_update_case external-export-fails
+  set_config DB_HOST db.example.com
+  FAKE_DUMP_FAIL=1 run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_not_called '^docker stop'
+  expect_container "$V312" running
+  expect_output "lock timeout"
+  expect_output "--update --tag=3.14.0 --yes --database-backed-up"
+
+  new_update_case external-own-backup
+  set_config DB_HOST db.example.com
+  FAKE_DUMP_FAIL=1 run_setup 'tcp_check() { :; }; DATABASE_BACKED_UP=true; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_not_called 'pg_dump'
+  expect_container payramapp/payram:3.14.0 running
+}
+
+# Run by another user than the one who installed PayRam, the new container would be
+# given an empty folder and start with an empty database.
+test_version_update_refuses_a_folder_without_the_database() {
+  new_update_case database-elsewhere
+  rm -rf "$HOME_DIR/.payram-core/db"
+  run_update "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "would start empty"
+  expect_not_called '^docker stop'
+  expect_container "$V312" running
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
