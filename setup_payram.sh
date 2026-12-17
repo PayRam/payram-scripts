@@ -1611,7 +1611,8 @@ print_database_backup_hint() {
 # config.env or in ~/.payraminfo/aes/<key>) gets its key file from this script
 # on the first update, so a v3.14 image is never handed the key.
 INSTALL_KEY_FILE_NAME="install.key"
-# --yes: answer the optional questions with their default (yes).
+# --yes: answer the optional questions with their default (yes), and take the
+# target version in an update without asking.
 ASSUME_YES=false
 INSTALL_KEY_MARKER_NAME=".install-key-in-file"
 
@@ -2773,6 +2774,39 @@ deploy_payram_container() {
   fi
 }
 
+# True when PayRam answers on its health endpoint. Asked from INSIDE the container,
+# so we don't care what host port was published or whether it's behind a custom
+# mapping. nginx serves on 80 (HTTP) and 443 (HTTPS) internally; the scheme is
+# decided by SSL_CERT_PATH (set for certbot/custom certs, empty for
+# external/no-SSL). The image ships wget (not curl); -S prints the status line on
+# stderr, which we match for "HTTP/... 200".
+payram_answers() {
+  local health_url="http://localhost/api/v1/health" ssl_opt=""
+  if [[ -n "${SSL_CERT_PATH:-}" ]]; then
+    health_url="https://localhost/api/v1/health"
+    ssl_opt="--no-check-certificate"
+  fi
+  # shellcheck disable=SC2086
+  docker exec payram wget -q -O /dev/null -S $ssl_opt "$health_url" 2>&1 | grep -q "HTTP/.* 200"
+}
+
+# wait_until_payram_answers MINUTES: the patient check behind the decision to keep
+# a new version or go back. A large database can migrate for minutes, and a line
+# with "error" in the log proves nothing, so only the health endpoint counts. A
+# container that keeps crashing is given up early: PayRam is offline meanwhile.
+wait_until_payram_answers() {
+  local tries=$(( $1 * 12 )) restarts_before restarts
+  restarts_before="$(docker inspect --format '{{.RestartCount}}' payram 2>/dev/null || true)"
+  while (( tries > 0 )); do
+    if payram_answers; then return 0; fi
+    restarts="$(docker inspect --format '{{.RestartCount}}' payram 2>/dev/null || true)"
+    if (( ${restarts:-0} - ${restarts_before:-0} >= 5 )); then return 1; fi
+    sleep "${HEALTH_POLL_SECONDS:-5}"
+    tries=$((tries - 1))
+  done
+  return 1
+}
+
 # Health check function
 perform_health_check() {
   echo
@@ -2798,21 +2832,7 @@ perform_health_check() {
     if echo "$logs" | grep -qi "server.*start\|ready\|listening\|started\|running"; then
       print_color "green" "   ✅ Application startup detected in logs"
 
-      # Authoritative check: hit the backend health endpoint from INSIDE
-      # the container, so we don't care what host port was published or
-      # whether it's behind a custom mapping. nginx serves on 80 (HTTP)
-      # and 443 (HTTPS) internally; the scheme is decided by SSL_CERT_PATH
-      # (set for certbot/custom certs, empty for external/no-SSL). The
-      # image ships wget (not curl); -S prints the status line on stderr,
-      # which we match for "HTTP/... 200".
-      local health_url="http://localhost/api/v1/health"
-      local ssl_opt=""
-      if [[ -n "${SSL_CERT_PATH:-}" ]]; then
-        health_url="https://localhost/api/v1/health"
-        ssl_opt="--no-check-certificate"
-      fi
-      # shellcheck disable=SC2086
-      if docker exec payram wget -q -O /dev/null -S $ssl_opt "$health_url" 2>&1 | grep -q "HTTP/.* 200"; then
+      if payram_answers; then
         print_color "green" "   ✅ Health endpoint /api/v1/health returned 200 OK"
         print_color "green" "   🎉 Health check passed - PayRam is healthy!"
         echo
@@ -2964,6 +2984,142 @@ validate_upgrade_readiness() {
   fi
 }
 
+# --- BACKUP AND WAY BACK FOR A VERSION UPDATE ---
+# One update, in this order: download the new image, stop PayRam, copy its data
+# folder, set the old container aside (never delete it), start the new one, wait
+# until it answers. Until it answers, every way out of the script (a failed step, a
+# full disk, Ctrl-C, a lost SSH session) goes through undo_unfinished_update, which
+# puts the version that ran before back with the data it had. Once PayRam answers
+# on the new version the data is never put back: it may have sent payouts by then.
+#
+# The database is copied as files while it is stopped, not exported with pg_dump:
+# a locked table or a large database cannot hold that up, and there is no time
+# limit to run into.
+PREVIOUS_CONTAINER="payram-previous"
+UPDATE_BACKUP_DIR=""        # this update's backup folder
+UNFINISHED_UPDATE=""        # "" | stopped | replaced: what undo has to put back
+DATABASE_BACKED_UP=false    # --database-backed-up
+HEALTH_WAIT_MINUTES=10
+
+# True when the backup is a copy of the stopped database's files. On macOS the
+# database is in a Docker volume, so there is nothing to copy on the host.
+database_files_on_host() {
+  database_is_bundled && [[ "$OS_FAMILY" != "macos" && -f "$PAYRAM_CORE_DIR/db/postgres/PG_VERSION" ]]
+}
+
+# Kilobytes the backup needs: the data folder without its logs.
+data_folder_kb() {
+  local all logs
+  all="$(du -skL "$PAYRAM_CORE_DIR" | cut -f1)"
+  logs="$(du -skL "$PAYRAM_CORE_DIR/log" 2>/dev/null | cut -f1)"
+  echo $(( all - ${logs:-0} ))
+}
+
+# Make the backup folder and check the copy fits, before anything is stopped.
+prepare_update_backup() {
+  local need_kb free_kb
+  UPDATE_BACKUP_DIR="$PAYRAM_HOME/.payram-backups/$(date +%Y%m%d-%H%M%S)"
+  (umask 077; mkdir -p "$UPDATE_BACKUP_DIR") || return 1
+  cp -p "$PAYRAM_INFO_DIR/config.env" "$UPDATE_BACKUP_DIR/config.env" || return 1
+  database_files_on_host || return 0
+
+  need_kb="$(data_folder_kb)"
+  free_kb="$(df -Pk "$UPDATE_BACKUP_DIR" | awk 'NR==2 {print $4}')"
+  log "INFO" "Backup size: $(( need_kb / 1024 )) MB. Free space: $(( free_kb / 1024 )) MB."
+  # 2 GB stay free for the new version to start in.
+  if (( free_kb < need_kb + 2 * 1024 * 1024 )); then
+    log "ERROR" "Not enough free space for a backup: $(( (need_kb + 2 * 1024 * 1024 - free_kb) / 1024 )) MB more is needed. Nothing was changed. Free that space, then run this again."
+    rm -rf "$UPDATE_BACKUP_DIR"
+    return 1
+  fi
+}
+
+# Export an external database while PayRam keeps running.
+export_external_database() {
+  if [[ "$DATABASE_BACKED_UP" == true ]]; then
+    log "INFO" "Using your own database backup (--database-backed-up)"
+    return 0
+  fi
+  log "INFO" "Your database is hosted separately ($DB_HOST). Backing it up while PayRam keeps running; a large one takes a while..."
+  # shellcheck disable=SC2016
+  if (umask 077; docker exec payram sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE="${POSTGRES_SSLMODE:-prefer}" exec pg_dump -Fc --lock-wait-timeout=60s -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE"' \
+      > "$UPDATE_BACKUP_DIR/database.dump" 2> "$UPDATE_BACKUP_DIR/database.log"); then
+    log "SUCCESS" "Database backup: $UPDATE_BACKUP_DIR/database.dump"
+    return 0
+  fi
+  tail -n 3 "$UPDATE_BACKUP_DIR/database.log" | sed 's/^/   /'
+  rm -rf "$UPDATE_BACKUP_DIR"
+  log "ERROR" "Your database could not be backed up from here. Nothing was changed and PayRam keeps running. Make a backup or snapshot at your database host, then run:"
+  print_color "gray" "  $(build_remote_command sudo --update --tag="$IMAGE_TAG" --yes --database-backed-up)"
+  return 1
+}
+
+# Copy the stopped PayRam's data folder, without its logs. Links are followed (-L):
+# a database kept on another disk through a link must be in the backup itself.
+copy_data_folder() {
+  local item
+  mkdir -p "$UPDATE_BACKUP_DIR/data" || return 1
+  for item in "$PAYRAM_CORE_DIR"/* "$PAYRAM_CORE_DIR"/.[!.]*; do
+    [[ -e "$item" && "$item" != "$PAYRAM_CORE_DIR/log" ]] || continue
+    cp -aL "$item" "$UPDATE_BACKUP_DIR/data/" || return 1
+  done
+}
+
+# Runs on every exit. Puts back the version that ran before an update that did
+# not finish; does nothing otherwise.
+undo_unfinished_update() {
+  local stage="$UNFINISHED_UPDATE" folder
+  [[ -n "$stage" ]] || return 0
+  UNFINISHED_UPDATE=""
+  set +e
+  trap '' INT TERM HUP
+  log "WARN" "The update did not finish. Going back to the version that ran before..."
+
+  if [[ "$stage" == "stopped" ]]; then
+    # Only a copy was being made: PayRam's own data was not touched.
+    rm -rf "$UPDATE_BACKUP_DIR"
+  else
+    docker logs --tail 200 payram > "$UPDATE_BACKUP_DIR/failed-version.log" 2>&1
+    if docker inspect "$PREVIOUS_CONTAINER" >/dev/null 2>&1; then
+      docker rm -f payram >/dev/null 2>&1
+      # Moved, not copied: it needs no space and is done at once.
+      mkdir -p "$UPDATE_BACKUP_DIR/data-of-failed-version"
+      for folder in db keys; do
+        [[ -e "$UPDATE_BACKUP_DIR/data/$folder" ]] || continue
+        mv "$PAYRAM_CORE_DIR/$folder" "$UPDATE_BACKUP_DIR/data-of-failed-version/$folder"
+        mv "$UPDATE_BACKUP_DIR/data/$folder" "$PAYRAM_CORE_DIR/$folder"
+      done
+      docker rename "$PREVIOUS_CONTAINER" payram >/dev/null
+    fi
+    cp -p "$UPDATE_BACKUP_DIR/config.env" "$PAYRAM_INFO_DIR/config.env"
+  fi
+
+  docker start payram >/dev/null
+  if wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+    log "SUCCESS" "PayRam is running again on the version it had before, with its data. It was not updated."
+  else
+    log "ERROR" "PayRam did not start again. Its data is safe in $PAYRAM_CORE_DIR. See: docker logs payram"
+  fi
+  if [[ -f "$UPDATE_BACKUP_DIR/failed-version.log" ]]; then
+    log "INFO" "What the new version reported: $UPDATE_BACKUP_DIR/failed-version.log (send this file to PayRam support)"
+  fi
+}
+
+# A lost SSH session also takes the screen away: write to the log file from then on.
+exit_on_lost_session() {
+  exec >> "$LOG_FILE" 2>&1
+  exit 129
+}
+
+# Keep this update's backup; remove the ones earlier updates made here.
+remove_older_update_backups() {
+  local dir
+  for dir in "$PAYRAM_HOME/.payram-backups"/*/; do
+    dir="${dir%/}"
+    if [[ -f "$dir/config.env" && "$dir" != "$UPDATE_BACKUP_DIR" ]]; then rm -rf "$dir"; fi
+  done
+}
+
 # Container update workflow
 update_payram_container() {
   log "INFO" "Starting PayRam update process..."
@@ -3006,7 +3162,11 @@ update_payram_container() {
   print_color "yellow" "3) Cancel update"
   
   while true; do
-    read -e -p "Select option (1-3): " choice
+    if [[ "$ASSUME_YES" == true ]]; then
+      choice=1
+    else
+      read -e -p "Select option (1-3): " choice
+    fi
     case $choice in
       1)
         IMAGE_TAG="$target_tag"
@@ -3037,7 +3197,9 @@ update_payram_container() {
   log "INFO" "  Database: $DB_HOST:$DB_PORT/$DB_NAME"
   warn_waiting_payouts_end_at_update "$(running_payram_version)"
   
-  read -e -p "Press [Enter] to proceed with update..."
+  if [[ "$ASSUME_YES" != true ]]; then
+    read -e -p "Press [Enter] to proceed with update..."
+  fi
 
   # Same tag: nothing to download. A restart keeps every published port, so
   # it is enough unless the container still publishes the database port;
@@ -3119,7 +3281,44 @@ deploy_payram_container_update() {
     fi
   fi
 
-  if payram_container_exists; then
+  # A new version gets a backup first. Going back to a version before v3.14
+  # ("prepared") does not: its old container is locked and cannot be put back.
+  local has_backup=false has_way_back=false
+  if [[ "$is_same_version" != true && "$prepared" != true ]] && payram_container_exists; then
+    if database_is_bundled && [[ "$OS_FAMILY" != "macos" ]] && ! database_files_on_host; then
+      log "ERROR" "PayRam's database is not in $PAYRAM_CORE_DIR, so the new version would start empty. Nothing was changed. Run this as the user who installed PayRam."
+      return 1
+    fi
+    prepare_update_backup || return 1
+    has_backup=true
+    if database_files_on_host; then
+      has_way_back=true
+      trap undo_unfinished_update EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap exit_on_lost_session HUP
+    elif ! database_is_bundled; then
+      export_external_database || return 1
+    else
+      log "WARN" "The database is in a Docker volume on macOS, so it is not part of the backup"
+    fi
+  fi
+
+  if [[ "$has_way_back" == true ]]; then
+    log "INFO" "Stopping PayRam to copy its data. PayRam is offline until the new version runs; please leave this open..."
+    UNFINISHED_UPDATE=stopped
+    docker stop -t 120 payram >/dev/null
+    if ! copy_data_folder; then
+      log "ERROR" "PayRam's data could not be copied"
+      return 1
+    fi
+    log "SUCCESS" "Backup: $UPDATE_BACKUP_DIR (keep it private: it holds your keys)"
+    if docker inspect "$PREVIOUS_CONTAINER" >/dev/null 2>&1; then
+      docker rm -f "$PREVIOUS_CONTAINER" >/dev/null   # left by an update that lost power
+    fi
+    UNFINISHED_UPDATE=replaced
+    docker rename payram "$PREVIOUS_CONTAINER"
+  elif payram_container_exists; then
     log "INFO" "Stopping existing PayRam container..."
     docker stop payram >/dev/null 2>&1 || true
     log "INFO" "Removing the old PayRam container..."
@@ -3142,6 +3341,18 @@ deploy_payram_container_update() {
   # The running check below reports a container that did not start.
   run_payram_container || true
 
+  # With a way back, the new version stays only if it answers.
+  if [[ "$has_way_back" == true ]]; then
+    log "INFO" "Waiting for PayRam $IMAGE_TAG to answer (up to $HEALTH_WAIT_MINUTES minutes)..."
+    if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+      log "ERROR" "PayRam $IMAGE_TAG did not start"
+      return 1
+    fi
+    UNFINISHED_UPDATE=""
+    trap - EXIT INT TERM HUP
+    docker rm "$PREVIOUS_CONTAINER" >/dev/null 2>&1 || true
+  fi
+
   # Verify deployment
   sleep 5
   if docker ps --filter name=payram --filter status=running --format '{{.Names}}' | grep -wq '^payram$'; then
@@ -3150,6 +3361,7 @@ deploy_payram_container_update() {
     # Perform health check
     if perform_health_check; then
       log "SUCCESS" "PayRam application is healthy and ready!"
+      if [[ "$has_backup" == true ]]; then remove_older_update_backups; fi
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
@@ -4465,7 +4677,10 @@ OPTIONS:
     --tag=<tag>             Specify Docker image tag (required with --update)
     --debug                 Enable debug logging
     -y, --yes               Answer the optional questions with their default (yes), e.g. removing
-                            the old key file ~/.payraminfo/aes/<key> after a v3.14 update
+                            the old key file ~/.payraminfo/aes/<key> after a v3.14 update. With
+                            --update it goes to the target version without asking.
+    --database-backed-up    With --update and an external database: you made your own database
+                            backup, so do not make one here
     -h, --help              Show this help message
 
 OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on updates):
@@ -4485,6 +4700,12 @@ THE INSTALL KEY:
     Installs from before v3.14 are migrated on the next --update; no new
     ~/.payraminfo/aes/<key> files are created.
 
+
+UPDATES:
+    --update copies PayRam's data to ~/.payram-backups before it changes anything (an external
+    database is exported there instead). PayRam is offline while its data is copied. If the new
+    version does not start, the version you had is put back with its data. The backup of the
+    last update is kept; it holds your keys, so keep it private.
 
 REMOTE COMMANDS:
 
@@ -4723,6 +4944,10 @@ main() {
         ;;
       -y|--yes)
         ASSUME_YES=true
+        shift
+        ;;
+      --database-backed-up)
+        DATABASE_BACKED_UP=true
         shift
         ;;
       *)

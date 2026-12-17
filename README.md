@@ -57,6 +57,12 @@ sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --tag=latest
 sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --help'
 ```
 
+Before it changes anything, `--update` copies PayRam's data to `~/.payram-backups`
+(an external database is exported there instead). PayRam is offline while its data is
+copied. If the new version does not start, the version you had is put back with its
+data. Keep the backup private: it holds your keys. Add `--yes` to update without
+questions, and `--tag=<version>` to choose the version.
+
 ## 💎 What is PayRam?
 
 PayRam is a **self-hosted cryptocurrency payment gateway** that enables businesses to accept crypto payments directly - **no middleman, no charge back, complete control**. Perfect for e-commerce, APIs, subscriptions, and any business wanting to embrace the future of payments.
