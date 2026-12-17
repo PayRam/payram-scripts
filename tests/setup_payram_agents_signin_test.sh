@@ -44,6 +44,8 @@ if [[ "$url" == */api/v1/wallets/hot ]]; then
   exit 0
 fi
 case "$url" in
+  */api/v1/system/site-url)
+    if [[ "$*" == *"-X POST"* ]]; then reply="$CASE_DIR/reply-site-url-post"; else printf '{"siteUrl":null}\n200'; exit 0; fi ;;
   */api/v1/signin/two-factor) reply="$CASE_DIR/reply-two-factor" ;;
   */api/v1/signin) reply="$CASE_DIR/reply-signin" ;;
   *) reply="" ;;
@@ -174,6 +176,45 @@ PATH="$FAKE_BIN:$PATH" CASE_DIR="$CASE_DIR" "$BASH_BIN" -c '
   api POST /api/v1/signin "{}" false
 ' run_api "$LIB" "$CASE_DIR" > "$CASE_DIR/out" 2>&1 < /dev/null || RC=$?
 grep -q 'Authorization' "$CASE_DIR/args" && fail "sent a session it was told not to" || pass
+
+# ensure_config: a 403 on the server-URL change says why. A fresh authenticator
+# code (any TWO_FACTOR_* code) is not "not root"; "not root" stays for a real
+# permission refusal.
+run_ensure_config() {
+  RC=0
+  PATH="$FAKE_BIN:$PATH" CASE_DIR="$CASE_DIR" "$BASH_BIN" -c '
+    source "$1"
+    PAYRAM_API_URL="http://payram.test"
+    TOKEN_FILE="$2/tokens.env"
+    ensure_token() { return 0; }
+    ensure_config
+  ' run_ensure_config "$LIB" "$CASE_DIR" > "$CASE_DIR/out" 2>&1 < /dev/null || RC=$?
+}
+
+if (exec </dev/tty) 2>/dev/null; then
+  echo "SKIP [config_403_code_required]: /dev/tty is available here; run without a terminal (CI) to cover it"
+else
+  new_case config_403_code_required
+  reply site-url-post 403 '{"error":{"code":"TWO_FACTOR_CODE_REQUIRED"}}'
+  run_ensure_config
+  [[ "$RC" -ne 0 ]] && pass || fail "exit 0, want an error"
+  out_has "fresh authenticator code is required" && pass || fail "no authenticator message: $(cat "$CASE_DIR/out")"
+  out_has "not root" && fail "called a 2FA step-up 'not root': $(cat "$CASE_DIR/out")" || pass
+fi
+
+new_case config_403_other_two_factor_code
+reply site-url-post 403 '{"error":{"code":"TWO_FACTOR_CODE_INVALID"}}'
+run_ensure_config
+[[ "$RC" -ne 0 ]] && pass || fail "exit 0, want an error"
+out_has "fresh authenticator code is required" && pass || fail "no authenticator message: $(cat "$CASE_DIR/out")"
+out_has "not root" && fail "called a 2FA refusal 'not root': $(cat "$CASE_DIR/out")" || pass
+
+new_case config_403_not_root
+reply site-url-post 403 '{"error":{"code":"FORBIDDEN"}}'
+run_ensure_config
+[[ "$RC" -ne 0 ]] && pass || fail "exit 0, want an error"
+out_has "not root" && pass || fail "lost the permission message: $(cat "$CASE_DIR/out")"
+out_has "authenticator" && fail "a plain refusal blamed the authenticator: $(cat "$CASE_DIR/out")" || pass
 
 echo "signin tests: $PASSED passed, $FAILED failed"
 [[ "$FAILED" -eq 0 ]]

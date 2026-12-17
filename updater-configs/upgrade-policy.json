@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
-  "latest": "3.13.0",
+  "latest": "3.14.0",
   "updater_api_init_version": "1.9.6",
+  "updater_latest": "v0.4.0",
   "arch_support": {
     "arm64": "1.9.1"
   },
@@ -12,6 +13,7 @@
     }
   ],
   "releases": [
+    "3.14.0",
     "3.13.0",
     "3.12.0",
     "3.11.2",
@@ -93,5 +95,5 @@
     "1.0.1",
     "1.0.0"
   ],
-  "dashboard_max": "3.13.0"
+  "dashboard_max": "3.14.0"
 }
