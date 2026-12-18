@@ -2,7 +2,7 @@
   "schema_version": 1,
   "latest": "3.14.0",
   "updater_api_init_version": "1.9.6",
-  "updater_latest": "v0.4.0",
+  "updater_latest": "v0.4.1",
   "arch_support": {
     "arm64": "1.9.1"
   },
