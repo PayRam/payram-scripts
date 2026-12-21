@@ -207,6 +207,16 @@ case "${1:-}" in
         echo '{"ok":true}'
         exit "$rc" ;;
     esac
+    # A psql probe in the container: the case's stand-in psql, with the -e settings.
+    if [[ " $* " == *" sh -c "*psql* ]]; then
+      [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+      probe_env=(); prev_arg=""
+      for a in "$@"; do
+        if [[ "$prev_arg" == "-e" && "$a" == *=* ]]; then probe_env+=("$a"); fi
+        prev_arg="$a"
+      done
+      exec env ${probe_env[@]+"${probe_env[@]}"} psql
+    fi
     if [[ " $* " == *" sh -c "*pg_dump* ]]; then
       [[ -z "${FAKE_DUMP_FAIL:-}" ]] || { echo "pg_dump: error: canceling statement due to lock timeout" >&2; exit 1; }
       echo "the dump"; exit 0

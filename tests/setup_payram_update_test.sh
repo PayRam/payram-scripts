@@ -1768,7 +1768,15 @@ fake_psql() {
 #!/bin/bash
 env | grep -E '^PGSSL' | sort > "$CASE_DIR/psql-env"
 echo "\${PGSSLMODE:-}" >> "$CASE_DIR/psql-attempts"
-grep -qx -- "\${PGSSLMODE:-}" "$CASE_DIR/psql-accepts"
+grep -qx -- "\${PGSSLMODE:-}" "$CASE_DIR/psql-accepts" && exit 0
+# A server that takes prefer but not require has no TLS: say it as libpq does.
+case "\${PGSSLMODE:-}" in require|verify-*)
+  if grep -qx prefer "$CASE_DIR/psql-accepts" && ! grep -qx require "$CASE_DIR/psql-accepts"; then
+    echo 'psql: error: connection to server at "db.example.com", port 5432 failed: server does not support SSL, but SSL was required' >&2
+  fi ;;
+esac
+echo 'psql: error: connection to server failed: FATAL:  password authentication failed for user "payram"' >&2
+exit 2
 EOF
   chmod +x "$CASE_DIR/bin/psql"
 }
@@ -1824,7 +1832,8 @@ test_new_external_database_chooses_tls_without_asking() {
   run_external_setup "n\n"
   expect_rc 1
   expect_output "Database connection failed"
-  expect_psql_attempts "require prefer"
+  expect_output "PostgreSQL said: psql: error: connection to server failed: FATAL:  password authentication failed"
+  expect_psql_attempts "require"
 }
 
 # With the provider's CA certificate in the data folder: verify-full; require
@@ -1844,13 +1853,15 @@ test_new_external_database_verifies_with_the_ca_file() {
   expect_psql_env "PGSSLMODE=verify-full PGSSLROOTCERT=$ca"
   expect_output "certificate and name are verified"
 
+  # Signed by the CA but issued to another name: verify-ca, which still fails
+  # closed if the file goes later (require would not).
   new_case tls-auto-name-mismatch
   data_folder_ca
-  fake_psql require prefer
+  fake_psql verify-ca require prefer
   run_external_setup
   expect_rc 0
-  expect_output "MODE=require"
-  expect_psql_attempts "verify-full require"
+  expect_output "MODE=verify-ca"
+  expect_psql_attempts "verify-full verify-ca"
   expect_output "not issued to db.example.com"
 
   # The server accepts require, but only without the (wrong) CA file: the fake
@@ -1862,7 +1873,7 @@ test_new_external_database_verifies_with_the_ca_file() {
   run_external_setup "n\n"
   expect_rc 1
   expect_output "does not match your database's certificate"
-  expect_psql_attempts "verify-full require require"
+  expect_psql_attempts "verify-full verify-ca require"
   expect_psql_env "PGSSLMODE=require"
 
   new_case tls-auto-junk-ca
@@ -1971,7 +1982,7 @@ test_external_database_export_uses_the_ca_file() {
   set_config POSTGRES_SSLMODE verify-full
   run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
   expect_rc 0
-  expect_called '^docker exec payram sh -c ca="\$\{PAYRAM_DATA_DIR:-/root/payram\}/tls/db-ca.crt"; .*export PGSSLROOTCERT="\$ca"; .*verify-\*\) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt .*pg_dump'
+  expect_called '^docker exec payram sh -c ca="\$\{PAYRAM_DATA_DIR:-/root/payram\}/tls/db-ca.crt"; case "\$\{POSTGRES_SSLMODE:-prefer\}" in require\|verify-\*\) .*export PGSSLROOTCERT="\$ca"; .*verify-\*\) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt .*pg_dump'
 }
 
 # A config.env with no POSTGRES_SSLMODE line and no container to read it from
@@ -2057,8 +2068,49 @@ test_update_checks_new_tls_settings_first() {
   fake_psql
   POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
   expect_rc 0
-  expect_output "Could not reach your database from this host"
+  expect_output "Could not reach your database to check its TLS settings"
   expect_container_env POSTGRES_SSLMODE require
+}
+
+# A require that fails for another reason (a login error, a dropped connection)
+# is reported, never taken as "the server has no TLS": no step down to prefer.
+test_new_external_database_only_steps_down_when_the_server_has_no_tls() {
+  new_case tls-auto-flaky
+  fake_psql prefer require
+  # The first require attempt fails (as a network blip would), then any works.
+  sed -i.bak 's|^grep -qx -- |[[ -f "'"$CASE_DIR"'/blip-done" ]] \&\& grep -qx -- |; s|^# A server that takes|touch "'"$CASE_DIR"'/blip-done"\n# A server that takes|' "$CASE_DIR/bin/psql"
+  run_external_setup "y\n$EXTERNAL_LOGIN"
+  expect_rc 0
+  expect_output "MODE=require"
+  expect_psql_attempts "require require"
+  expect_no_output "does not offer TLS"
+}
+
+# prefer, allow and disable never name the CA file (PayRam does not verify then,
+# and libpq would verify against it and fall back to plain text on a mismatch).
+test_plaintext_modes_never_use_the_ca_file() {
+  new_case tls-prefer-no-ca
+  data_folder_ca
+  fake_psql prefer
+  POSTGRES_SSLMODE=prefer run_external_setup
+  expect_rc 0
+  expect_psql_env "PGSSLMODE=prefer"
+}
+
+# An update never weakens the running container's encryption unasked: a
+# config.env that says prefer while PayRam runs require keeps require.
+test_update_never_weakens_tls_unasked() {
+  external_case tls-no-weakening prefer
+  printf 'POSTGRES_SSLMODE=require\nPOSTGRES_HOST=db.example.com\n' > "$STATE/container/env"
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_output "keeping require"
+  expect_container_env POSTGRES_SSLMODE require
+  expect_not_called "^docker (rm|run)"
+  # Asked for on this run, it is done.
+  POSTGRES_SSLMODE=prefer PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE prefer
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

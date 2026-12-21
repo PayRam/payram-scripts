@@ -1018,6 +1018,9 @@ configure_external_database() {
       print_color "gray" "  • Verify database name exists"
       print_color "gray" "  • Confirm username/password are correct"
       print_color "gray" "  • Check firewall settings (port $DB_PORT)"
+      if [[ -n "${DB_TEST_ERROR:-}" ]]; then
+        print_color "gray" "  • PostgreSQL said: $DB_TEST_ERROR"
+      fi
       if [[ -n "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
         print_color "gray" "  • You set POSTGRES_SSLMODE=$INVOKED_POSTGRES_SSLMODE: the server must accept it (unset it to let the installer choose)"
       fi
@@ -1055,15 +1058,15 @@ sslmode_allows_plaintext() {
 # asking, by connecting with the strongest one first:
 #   - POSTGRES_SSLMODE given to this run (advanced): used as given, never weakened;
 #   - the CA certificate at tls/db-ca.crt in the data folder: verify-full, else
-#     require (which checks the chain against the file, so a certificate whose
-#     name does not match the host still connects). A file that does not match
+#     verify-ca (the certificate is signed by that CA but issued to another
+#     name). Both fail closed if the file later goes. A file that does not match
 #     the server at all is an error, never a silent step down to plain text;
-#   - otherwise: require (always encrypted), and prefer only when the server
-#     offers no TLS at all, with a warning and the way to fix it.
-# Returns 1 when no mode connects (wrong login, host or port), with
-# POSTGRES_SSLMODE left at the first one tried.
+#   - otherwise: require (always encrypted), and prefer only when libpq says the
+#     server offers no TLS at all, with a warning and the way to fix it. Any
+#     other failure (login, network) is reported, not taken as "no TLS".
+# Returns 1 when nothing connects, with POSTGRES_SSLMODE at the first mode tried.
 select_database_tls() {
-  local modes mode ca
+  local mode ca
   ca="$(database_ca_file)"
   if [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
     # PayRam would refuse to connect with it (or ignore a link): say so now.
@@ -1073,42 +1076,48 @@ select_database_tls() {
     return 1
   fi
   if [[ -n "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
-    modes="$INVOKED_POSTGRES_SSLMODE"
-  elif usable_database_ca; then
-    modes="verify-full require"
-  else
-    modes="require prefer"
+    POSTGRES_SSLMODE="$INVOKED_POSTGRES_SSLMODE"
+    test_postgres_connection && { report_database_tls; return 0; }
+    return 1
   fi
-  for mode in $modes; do
-    POSTGRES_SSLMODE="$mode"
-    if test_postgres_connection; then
-      report_database_tls
-      return 0
-    fi
-  done
-  if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] && usable_database_ca; then
+  if usable_database_ca; then
+    for mode in verify-full verify-ca; do
+      POSTGRES_SSLMODE="$mode"
+      test_postgres_connection && { report_database_tls; return 0; }
+    done
     # Does the server answer without the file? (libpq checks a CA file even
     # under prefer, so the probe leaves it out.)
     POSTGRES_SSLMODE="require"
     if SKIP_DATABASE_CA=true test_postgres_connection; then
       print_color "red" "❌ The CA certificate at $ca does not match your database's certificate."
       print_color "gray" "   Replace it with your provider's CA certificate (PEM), or remove it to connect encrypted without it."
-      POSTGRES_SSLMODE="verify-full"
-      return 1
     fi
+    POSTGRES_SSLMODE="verify-full"
+    return 1
   fi
-  POSTGRES_SSLMODE="${modes%% *}"
+  POSTGRES_SSLMODE="require"
+  test_postgres_connection && { report_database_tls; return 0; }
+  if server_lacks_tls; then
+    POSTGRES_SSLMODE="prefer"
+    test_postgres_connection && { report_database_tls; return 0; }
+  fi
+  POSTGRES_SSLMODE="require"
   return 1
 }
 
 # True when the data folder holds a CA certificate PayRam can use: a regular
-# file with one name (start-up refuses links), in PEM.
+# file with one name (start-up refuses links), in PEM. Without openssl on this
+# host, the PEM header is checked instead.
 usable_database_ca() {
   local ca
   ca="$(database_ca_file)"
   [[ -f "$ca" && ! -L "$ca" && ! -L "$(dirname "$ca")" ]] || return 1
   [[ -n "$(find "$ca" -maxdepth 0 -type f -links 1 2>/dev/null)" ]] || return 1
-  openssl x509 -in "$ca" -noout >/dev/null 2>&1
+  if command -v openssl >/dev/null 2>&1; then
+    openssl x509 -in "$ca" -noout >/dev/null 2>&1
+  else
+    grep -q -- '-----BEGIN CERTIFICATE-----' "$ca"
+  fi
 }
 
 # One line on what the chosen mode protects, and the next step when it is not
@@ -1118,14 +1127,14 @@ report_database_tls() {
     verify-full)
       print_color "green" "🔒 Encrypted, and the server's certificate and name are verified (verify-full)" ;;
     verify-ca)
-      print_color "green" "🔒 Encrypted, and the server's certificate is verified (verify-ca)" ;;
-    require)
-      if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] && usable_database_ca; then
-        print_color "yellow" "🔒 Encrypted, and the server's certificate is signed by your CA, but it is not issued to $DB_HOST: connect with the host name on the certificate for full verification"
+      if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        print_color "yellow" "🔒 Encrypted, and the server's certificate is signed by your CA (verify-ca), but it is not issued to $DB_HOST: connect with the host name on the certificate for full verification"
       else
-        print_color "green" "🔒 Encrypted, never plain text (require)"
-        print_color "gray" "   To also verify the server, save your provider's CA certificate as $(database_ca_file) and run this installer with --update"
+        print_color "green" "🔒 Encrypted, and the server's certificate is verified (verify-ca)"
       fi ;;
+    require)
+      print_color "green" "🔒 Encrypted, never plain text (require)"
+      print_color "gray" "   To also verify the server, save your provider's CA certificate as $(database_ca_file) and run this installer with --update" ;;
     *)
       if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
         print_color "yellow" "⚠️  Your database does not offer TLS, so the connection is not encrypted ($POSTGRES_SSLMODE)."
@@ -1160,9 +1169,10 @@ host_database_ca_root() {
 restart_updater_for_env() {
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet payram-updater 2>/dev/null; then
     systemctl restart payram-updater
-  elif [[ -f /Library/LaunchDaemons/com.payram.updater.plist ]]; then
-    launchctl unload /Library/LaunchDaemons/com.payram.updater.plist 2>/dev/null || true
-    launchctl load /Library/LaunchDaemons/com.payram.updater.plist
+  elif launchctl print system/com.payram.updater >/dev/null 2>&1; then
+    # Loaded (an updater the operator unloaded stays off). Stops and starts it
+    # in one step, so the old process has let go of its port.
+    launchctl kickstart -k system/com.payram.updater
   fi
 }
 
@@ -1174,9 +1184,9 @@ sync_updater_database_ca() {
     log "WARN" "The database CA path $want cannot be written to $UPDATER_ENV_FILE; the updater's backups use its default"
     return 0
   fi
-  while IFS= read -r line; do
-    if [[ "$line" == PGSSLROOTCERT=* ]]; then
-      if [[ "$prev" == "$UPDATER_CA_MARKER" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?PGSSLROOTCERT[[:space:]]*= ]]; then
+      if [[ "$prev" == "$UPDATER_CA_MARKER" && "$line" == PGSSLROOTCERT=* ]]; then
         managed=true
         current="${line#PGSSLROOTCERT=}"; current="${current%\"}"; current="${current#\"}"
       else
@@ -1192,6 +1202,7 @@ sync_updater_database_ca() {
     $0 == marker { skip = 1; next }
     skip && /^PGSSLROOTCERT=/ { skip = 0; next }
     { skip = 0; print }' "$UPDATER_ENV_FILE" > "$tmp"
+  # awk ends the last line with a newline, so the added line never joins it.
   if [[ -n "$want" ]]; then
     printf '%s\nPGSSLROOTCERT="%s"\n' "$UPDATER_CA_MARKER" "$want" >> "$tmp"
   fi
@@ -1210,16 +1221,29 @@ sync_updater_database_ca() {
 # (the same CAs payram-core trusts then; a file path works with every libpq,
 # where "system" needs libpq 16 or newer).
 host_database_tls_env() {
-  local ca bundle
-  printf 'PGSSLMODE=%s\n' "${POSTGRES_SSLMODE:-prefer}"
+  local ca bundle mode="${POSTGRES_SSLMODE:-prefer}"
+  printf 'PGSSLMODE=%s\n' "$mode"
+  # Under disable, allow and prefer PayRam never verifies: no trust root then
+  # (libpq would verify against one, and fall back to plain text on a mismatch).
+  sslmode_allows_plaintext "$mode" && return 0
   ca="$(database_ca_file)"
   if [[ -f "$ca" && ! -L "$ca" && "${SKIP_DATABASE_CA:-}" != true ]]; then
     printf 'PGSSLROOTCERT=%s\n' "$ca"
-  elif [[ "${POSTGRES_SSLMODE:-}" == verify-* ]]; then
-    for bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-      if [[ -f "$bundle" ]]; then printf 'PGSSLROOTCERT=%s\n' "$bundle"; break; fi
-    done
+  elif [[ "$mode" == verify-* ]]; then
+    bundle="$(system_ca_bundle)"
+    [[ -n "$bundle" ]] && printf 'PGSSLROOTCERT=%s\n' "$bundle"
   fi
+  return 0
+}
+
+# The file of trusted CAs on this host (Debian/Ubuntu/Alpine, RHEL/Fedora,
+# openSUSE, macOS), or SSL_CERT_FILE when it names one.
+system_ca_bundle() {
+  local bundle
+  for bundle in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+      /etc/ssl/ca-bundle.pem /var/lib/ca-certificates/ca-bundle.pem /etc/ssl/cert.pem; do
+    if [[ -n "$bundle" && -f "$bundle" ]]; then printf '%s' "$bundle"; return 0; fi
+  done
 }
 
 # warn_database_tls: one warning, with the one-line fix, when an external
@@ -1234,38 +1258,75 @@ warn_database_tls() {
   print_color "gray" "   For verify-full, first copy your database's CA certificate to $(database_ca_file)"
 }
 
+# database_probe MODE [without-ca]: can PayRam reach its external database
+# with MODE (and the data folder's CA certificate, for a mode that verifies)?
+# Asked inside the running PayRam container when there is one: it reaches the
+# database by definition, with PayRam's own client. Else from this host.
+CONTAINER_DATABASE_CA="/root/payram/$DATABASE_CA_REL"
+database_probe() {
+  local mode="$1" skip="${2:-}" ca_args=()
+  if payram_container_running; then
+    if ! sslmode_allows_plaintext "$mode"; then
+      if [[ "$skip" != without-ca ]] && usable_database_ca; then
+        ca_args=(-e "PGSSLROOTCERT=$CONTAINER_DATABASE_CA")
+      elif [[ "$mode" == verify-* ]]; then
+        ca_args=(-e "PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt")
+      fi
+    fi
+    # shellcheck disable=SC2016
+    docker exec -e "PGSSLMODE=$mode" ${ca_args[@]+"${ca_args[@]}"} payram sh -c \
+      'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -h "$POSTGRES_HOST" -p "${POSTGRES_PORT:-5432}" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE" -c "\q"' \
+      >/dev/null 2>&1
+    return
+  fi
+  if [[ "$skip" == without-ca ]]; then
+    POSTGRES_SSLMODE="$mode" SKIP_DATABASE_CA=true test_postgres_connection
+  else
+    POSTGRES_SSLMODE="$mode" test_postgres_connection
+  fi
+}
+
 # check_database_tls_before_update: an update must not leave PayRam unable to
-# reach its external database. When the TLS settings PayRam will start with
-# differ from the running container's (a new POSTGRES_SSLMODE, or a CA file in
-# the data folder), they are tried from this host first. If they fail where
-# the current ones work, the update stops before anything is changed. If this
-# host cannot reach the database either way (a private Docker network, say),
-# it cannot judge and the update goes on, with a note.
+# reach its external database, nor weaken its encryption unasked.
+#   - A mode that verifies or requires TLS in the running container is never
+#     replaced by one that allows plain text, unless POSTGRES_SSLMODE was given
+#     to this run.
+#   - When the TLS settings PayRam will start with differ from the running
+#     container's (a new mode, or a CA file in the data folder), they are tried
+#     first (inside the container when it runs). If they fail where the current
+#     ones work, or the CA file is not usable, the update stops before anything
+#     is changed. If neither works from here, it cannot judge and goes on.
 check_database_tls_before_update() {
   local wanted current ca
   database_is_bundled && return 0
   wanted="${POSTGRES_SSLMODE:-prefer}"
   current="$(detect_container_env_value POSTGRES_SSLMODE)"
   ca="$(database_ca_file)"
-  if [[ "$wanted" == "${current:-$wanted}" && ! -e "$ca" && ! -L "$ca" ]]; then
+  if [[ -n "$current" && -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] \
+      && ! sslmode_allows_plaintext "$current" && sslmode_allows_plaintext "$wanted"; then
+    log "WARN" "config.env says POSTGRES_SSLMODE=$wanted, but PayRam runs with $current; keeping $current (to change it, run this with POSTGRES_SSLMODE set)"
+    POSTGRES_SSLMODE="$current"
+    wanted="$current"
+  fi
+  if [[ "$wanted" == "${current:-$wanted}" ]] && { sslmode_allows_plaintext "$wanted" || [[ ! -e "$ca" && ! -L "$ca" ]]; }; then
     return 0
   fi
-  if [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
+  if ! sslmode_allows_plaintext "$wanted" && [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
     log "ERROR" "$ca is not a usable CA certificate (one PEM file of its own, not a link): PayRam would not reach your database with it. Replace it with your provider's CA certificate or remove it, then run this again. Nothing was changed."
     return 1
   fi
-  if test_postgres_connection; then
+  if database_probe "$wanted"; then
     return 0
   fi
-  if POSTGRES_SSLMODE="${current:-prefer}" SKIP_DATABASE_CA=true test_postgres_connection; then
-    if [[ -e "$ca" ]]; then
+  if database_probe "${current:-prefer}" without-ca; then
+    if [[ -e "$ca" ]] && ! sslmode_allows_plaintext "$wanted"; then
       log "ERROR" "Your database refuses POSTGRES_SSLMODE=$wanted with the CA certificate $ca (it works as it is now). Check that the file is your provider's CA certificate and that $DB_HOST is the name on the server's certificate, or remove the file. Nothing was changed."
     else
       log "ERROR" "Your database refuses POSTGRES_SSLMODE=$wanted (it works as it is now, with ${current:-prefer}): turn on TLS (SSL) at the database first. Nothing was changed."
     fi
     return 1
   fi
-  log "WARN" "Could not reach your database from this host to check its TLS settings; PayRam will use POSTGRES_SSLMODE=$wanted"
+  log "WARN" "Could not reach your database to check its TLS settings; PayRam will use POSTGRES_SSLMODE=$wanted"
   return 0
 }
 
@@ -1822,16 +1883,21 @@ test_postgres_connection() {
   echo "$DB_HOST:$DB_PORT:$DB_NAME:$DB_USER:$DB_PASSWORD" > "$pgpass_file"
   chmod 600 "$pgpass_file"
   
-  # Test connection, with the TLS settings PayRam will use
-  local tls_env=() line
+  # Test connection, with the TLS settings PayRam will use. psql's first error
+  # line is kept in DB_TEST_ERROR (it names no password).
+  local tls_env=() line err_file rc=0
   while IFS= read -r line; do [[ -n "$line" ]] && tls_env+=("$line"); done < <(host_database_tls_env)
-  if env PGPASSFILE="$pgpass_file" ${tls_env[@]+"${tls_env[@]}"} psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "\q" &>/dev/null; then
-    rm -f "$pgpass_file"
-    return 0
-  else
-    rm -f "$pgpass_file"
-    return 1
-  fi
+  err_file="$(mktemp)"
+  env PGPASSFILE="$pgpass_file" ${tls_env[@]+"${tls_env[@]}"} psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "\q" >/dev/null 2>"$err_file" || rc=$?
+  DB_TEST_ERROR="$(grep -m1 -v '^[[:space:]]*$' "$err_file" 2>/dev/null || true)"
+  rm -f "$pgpass_file" "$err_file"
+  return "$rc"
+}
+
+# True when the last connection test failed only because the server offers no
+# TLS (libpq: "server does not support SSL, but SSL was required").
+server_lacks_tls() {
+  [[ "${DB_TEST_ERROR:-}" == *"does not support SSL"* ]]
 }
 
 # --- DATABASE BACKUP HINT ---
@@ -3315,10 +3381,10 @@ export_external_database() {
   fi
   log "INFO" "Your database is hosted separately ($DB_HOST). Backing it up while PayRam keeps running; a large one takes a while..."
   # shellcheck disable=SC2016
-  # The TLS settings payram-core uses: the data folder's CA certificate, else
-  # for verify-ca/verify-full the system's CAs (the image's bundle file: libpq
-  # allows "system" with verify-full only).
-  if (umask 077; docker exec payram sh -c 'ca="${PAYRAM_DATA_DIR:-/root/payram}/tls/db-ca.crt"; if [ -z "${PGSSLROOTCERT:-}" ] && [ -f "$ca" ] && [ ! -L "$ca" ]; then export PGSSLROOTCERT="$ca"; elif [ -z "${PGSSLROOTCERT:-}" ]; then case "${POSTGRES_SSLMODE:-}" in verify-*) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt ;; esac; fi; PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE="${POSTGRES_SSLMODE:-prefer}" exec pg_dump -Fc --lock-wait-timeout=60s -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE"' \
+  # The TLS settings payram-core uses: for require and the verify modes, the
+  # data folder's CA certificate, else for verify-ca/verify-full the system's
+  # CAs (the image's bundle file: libpq allows "system" with verify-full only).
+  if (umask 077; docker exec payram sh -c 'ca="${PAYRAM_DATA_DIR:-/root/payram}/tls/db-ca.crt"; case "${POSTGRES_SSLMODE:-prefer}" in require|verify-*) if [ -z "${PGSSLROOTCERT:-}" ] && [ -f "$ca" ] && [ ! -L "$ca" ]; then export PGSSLROOTCERT="$ca"; elif [ -z "${PGSSLROOTCERT:-}" ]; then case "${POSTGRES_SSLMODE:-}" in verify-*) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt ;; esac; fi ;; esac; PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE="${POSTGRES_SSLMODE:-prefer}" exec pg_dump -Fc --lock-wait-timeout=60s -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE"' \
       > "$UPDATE_BACKUP_DIR/database.dump" 2> "$UPDATE_BACKUP_DIR/database.log"); then
     log "SUCCESS" "Database backup: $UPDATE_BACKUP_DIR/database.dump"
     return 0
@@ -3474,7 +3540,7 @@ update_payram_container() {
   log "INFO" "  Network: $NETWORK_TYPE"
   log "INFO" "  Server: $SERVER"
   log "INFO" "  Database: $DB_HOST:$DB_PORT/$DB_NAME"
-  database_is_bundled || log "INFO" "  Database TLS: ${POSTGRES_SSLMODE:-disable}$([[ -f "$(database_ca_file)" ]] && printf ' (CA certificate %s)' "$(database_ca_file)")"
+  database_is_bundled || log "INFO" "  Database TLS: ${POSTGRES_SSLMODE:-prefer}$(! sslmode_allows_plaintext "${POSTGRES_SSLMODE:-}" && [[ -f "$(database_ca_file)" ]] && printf ' (CA certificate %s)' "$(database_ca_file)")"
   warn_database_tls
   warn_waiting_payouts_end_at_update "$(running_payram_version)"
   
