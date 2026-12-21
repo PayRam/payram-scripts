@@ -1754,13 +1754,17 @@ test_database_sslmode_value_is_checked() {
   done
 }
 
-# fake_psql: a psql that records the TLS settings it was started with.
+# fake_psql MODES...: a psql that connects only with these PGSSLMODE values (the
+# server's behaviour) and records the TLS settings of every attempt.
 fake_psql() {
   mkdir -p "$CASE_DIR/bin"
+  printf '%s\n' "$@" > "$CASE_DIR/psql-accepts"
+  : > "$CASE_DIR/psql-attempts"
   cat > "$CASE_DIR/bin/psql" <<EOF
 #!/bin/bash
 env | grep -E '^PGSSL' | sort > "$CASE_DIR/psql-env"
-exit 0
+echo "\${PGSSLMODE:-}" >> "$CASE_DIR/psql-attempts"
+grep -qx -- "\${PGSSLMODE:-}" "$CASE_DIR/psql-accepts"
 EOF
   chmod +x "$CASE_DIR/bin/psql"
 }
@@ -1769,53 +1773,186 @@ expect_psql_env() {
   actual="$(tr '\n' ' ' < "$CASE_DIR/psql-env" 2>/dev/null | sed 's/ *$//')"
   if [[ "$actual" == "$1" ]]; then pass; else fail "psql ran with '$actual', expected '$1'"; fi
 }
+expect_psql_attempts() {
+  local actual
+  actual="$(tr '\n' ' ' < "$CASE_DIR/psql-attempts" 2>/dev/null | sed 's/ *$//')"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "psql tried '$actual', expected '$1'"; fi
+}
 # new_ca FILE: a self-signed CA certificate.
 new_ca() {
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CASE_DIR/ca.key" -out "$1" -days 2 -subj "/CN=test database CA" >/dev/null 2>&1
 }
+# data_folder_ca: the CA certificate in the data folder, as the operator puts it.
+data_folder_ca() {
+  mkdir -p "$HOME_DIR/.payram-core/tls"
+  new_ca "$HOME_DIR/.payram-core/tls/db-ca.crt"
+}
+EXTERNAL_LOGIN="db.example.com\n5432\npayram\npayram\nsecret\n"
+run_external_setup() {  # KEYSTROKES (after the login)
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "$EXTERNAL_LOGIN${1:-}"
+}
 
-# A new external database: require by default (encrypted, never plain text), and
-# verify-full with the database's CA certificate, which is checked, kept in the
-# data folder for every update, and used by the connection test.
-test_new_external_database_asks_for_tls() {
-  local creds="db.example.com\n5432\npayram\npayram\nsecret\n" ca
-  new_case tls-new-default
-  fake_psql
-  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "$creds\n"
+# A new external database is not asked about TLS: the installer connects with the
+# strongest mode that works. Without a CA file: require (encrypted), and prefer
+# only when the server offers no TLS, with a warning and the fix.
+test_new_external_database_chooses_tls_without_asking() {
+  new_case tls-auto-require
+  fake_psql require prefer
+  run_external_setup
   expect_rc 0
   expect_output "MODE=require"
+  expect_psql_attempts "require"
   expect_psql_env "PGSSLMODE=require"
+  expect_output "Encrypted, never plain text (require)"
+  expect_no_output "Select option"
 
-  new_case tls-new-verify-full
+  new_case tls-auto-no-tls-server
+  fake_psql prefer disable
+  run_external_setup
+  expect_rc 0
+  expect_output "MODE=prefer"
+  expect_psql_attempts "require prefer"
+  expect_output "does not offer TLS"
+
+  # Wrong login: no mode connects, the operator is told and asked to retry (n).
+  new_case tls-auto-wrong-login
   fake_psql
-  ca="$CASE_DIR/my-ca.pem"
-  new_ca "$ca"
-  echo "not a certificate" > "$CASE_DIR/junk.pem"
-  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' \
-    "${creds}2\n$CASE_DIR/missing.pem\n$CASE_DIR/junk.pem\n$ca\n"
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "Database connection failed"
+  expect_psql_attempts "require prefer"
+}
+
+# With the provider's CA certificate in the data folder: verify-full; require
+# (chain checked against the file) when the certificate's name differs from the
+# host; an error, never plain text, when the file does not match the server; and
+# an error for a file that is not a usable certificate.
+test_new_external_database_verifies_with_the_ca_file() {
+  local ca
+  new_case tls-auto-verify-full
+  data_folder_ca
+  ca="$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql verify-full require prefer
+  run_external_setup
   expect_rc 0
   expect_output "MODE=verify-full"
-  expect_output "No file at $CASE_DIR/missing.pem"
-  expect_output "is not a PEM certificate"
-  if cmp -s "$ca" "$HOME_DIR/.payram-core/tls/db-ca.crt"; then pass; else fail "the CA certificate was not saved to the data folder"; fi
-  if [[ "$(file_mode "$HOME_DIR/.payram-core/tls/db-ca.crt")" == 644 ]]; then pass; else fail "the CA certificate is not 0644"; fi
-  expect_psql_env "PGSSLMODE=verify-full PGSSLROOTCERT=$HOME_DIR/.payram-core/tls/db-ca.crt"
+  expect_psql_attempts "verify-full"
+  expect_psql_env "PGSSLMODE=verify-full PGSSLROOTCERT=$ca"
+  expect_output "certificate and name are verified"
 
-  # verify-full with no CA file: the system's CA bundle (what payram-core trusts then).
-  new_case tls-new-verify-full-system
-  fake_psql
-  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "${creds}2\n\n"
+  new_case tls-auto-name-mismatch
+  data_folder_ca
+  fake_psql require prefer
+  run_external_setup
+  expect_rc 0
+  expect_output "MODE=require"
+  expect_psql_attempts "verify-full require"
+  expect_output "not issued to db.example.com"
+
+  new_case tls-auto-wrong-ca
+  data_folder_ca
+  fake_psql prefer
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "does not match your database's certificate"
+  expect_psql_attempts "verify-full require prefer"
+
+  new_case tls-auto-junk-ca
+  mkdir -p "$HOME_DIR/.payram-core/tls"
+  echo "not a certificate" > "$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql require prefer
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "is not a usable CA certificate"
+  expect_psql_attempts ""
+
+  new_case tls-auto-linked-ca
+  mkdir -p "$HOME_DIR/.payram-core/tls" "$CASE_DIR/elsewhere"
+  new_ca "$CASE_DIR/elsewhere/ca.pem"
+  ln -s "$CASE_DIR/elsewhere/ca.pem" "$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql verify-full require prefer
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "is not a usable CA certificate"
+}
+
+# POSTGRES_SSLMODE given to the run (advanced) is used as given and never
+# weakened: if the server refuses it, the setup stops instead of stepping down.
+test_new_external_database_explicit_mode_is_never_weakened() {
+  new_case tls-explicit-verify-full
+  fake_psql verify-full require prefer
+  POSTGRES_SSLMODE=verify-full run_external_setup
   expect_rc 0
   expect_output "MODE=verify-full"
   if grep -q -E '^PGSSLROOTCERT=/etc/(ssl|pki)/' "$CASE_DIR/psql-env"; then pass; else fail "no system CA bundle for verify-full: $(cat "$CASE_DIR/psql-env")"; fi
 
-  # disable is still possible (a private network), with a warning.
-  new_case tls-new-disable
-  fake_psql
-  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "${creds}3\n"
+  new_case tls-explicit-require-no-tls-server
+  fake_psql prefer
+  POSTGRES_SSLMODE=require run_external_setup "n\n"
+  expect_rc 1
+  expect_psql_attempts "require"
+  expect_output "You set POSTGRES_SSLMODE=require"
+
+  new_case tls-explicit-disable
+  fake_psql disable
+  POSTGRES_SSLMODE=disable run_external_setup
   expect_rc 0
   expect_output "MODE=disable"
-  expect_output "can cross the network unencrypted"
+  expect_output "can be unencrypted"
+}
+
+# Every updater since v0.2.3 runs pg_dump with the environment of
+# /etc/payram/updater.env, so one marked PGSSLROOTCERT line there lets an
+# updater of any version check the database the way PayRam does. The line
+# follows the install; an operator's own line is never touched.
+test_updater_env_follows_the_database_ca() {
+  local envf ca
+  new_case tls-updater-env
+  envf="$CASE_DIR/updater.env"
+  printf 'UPDATER_PORT=2567\nPOLICY_URL=https://example.test/policy.json\n' > "$envf"
+  chmod 600 "$envf"
+  data_folder_ca
+  ca="$HOME_DIR/.payram-core/tls/db-ca.crt"
+  local sync='get_payram_directories; restart_updater_for_env() { echo RESTARTED; }; DB_HOST=db.example.com; sync_updater_database_ca'
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  expect_rc 0
+  if grep -qx "PGSSLROOTCERT=\"$ca\"" "$envf"; then pass; else fail "no CA line in updater.env: $(cat "$envf")"; fi
+  if grep -qx "UPDATER_PORT=2567" "$envf"; then pass; else fail "updater.env lost a setting"; fi
+  if [[ "$(file_mode "$envf")" == 600 ]]; then pass; else fail "updater.env is not 0600"; fi
+  expect_output "RESTARTED"
+
+  # Nothing changed: no rewrite, no restart.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  expect_no_output "RESTARTED"
+  if [[ "$(grep -c '^PGSSLROOTCERT=' "$envf")" == 1 ]]; then pass; else fail "the line was added twice"; fi
+
+  # The CA file removed, require: the line goes.
+  rm -f "$ca"
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "the line stayed without a CA file"; else pass; fi
+  if grep -qF "kept in step by setup_payram.sh" "$envf"; then fail "the marker stayed"; else pass; fi
+  expect_output "RESTARTED"
+
+  # verify-full without a file: the system bundle.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "$sync" ""
+  if grep -q -E '^PGSSLROOTCERT="/etc/(ssl|pki)/' "$envf"; then pass; else fail "no system bundle line: $(cat "$envf")"; fi
+
+  # The bundled database: no line.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=prefer run_setup 'get_payram_directories; restart_updater_for_env() { echo RESTARTED; }; DB_HOST=localhost; sync_updater_database_ca' ""
+  if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "a bundled install got a CA line"; else pass; fi
+
+  # An operator's own line is left alone.
+  printf 'PGSSLROOTCERT=/opt/my-ca.pem\n' >> "$envf"
+  data_folder_ca
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  if [[ "$(grep '^PGSSLROOTCERT=' "$envf")" == "PGSSLROOTCERT=/opt/my-ca.pem" ]]; then pass; else fail "the operator's line was changed: $(cat "$envf")"; fi
+  expect_output "sets its own PGSSLROOTCERT"
+  expect_no_output "RESTARTED"
+
+  # No updater installed (no env file): nothing is created.
+  rm -f "$envf"
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  if [[ -e "$envf" ]]; then fail "an env file was created"; else pass; fi
 }
 
 # The update's own backup of an external database runs pg_dump in the container
@@ -1845,24 +1982,22 @@ test_missing_saved_sslmode_keeps_prefer() {
   expect_config POSTGRES_SSLMODE prefer
 }
 
-# A run-environment mode is the default answer, never an override of the
-# operator's choice; an old temporary file in tls/ is never written through.
-test_tls_answer_is_final_and_ca_copy_is_safe() {
-  local creds="db.example.com\n5432\npayram\npayram\nsecret\n" ca
-  new_case tls-answer-final
-  fake_psql
-  ca="$CASE_DIR/my-ca.pem"
-  new_ca "$ca"
-  mkdir -p "$HOME_DIR/.payram-core/tls" "$CASE_DIR/secret"
-  echo "a key" > "$CASE_DIR/secret/install.key"; chmod 600 "$CASE_DIR/secret/install.key"
-  ln -s "$CASE_DIR/secret/install.key" "$HOME_DIR/.payram-core/tls/.db-ca.crt.tmp"
-  POSTGRES_SSLMODE=disable PATH="$CASE_DIR/bin:$PATH" run_setup \
-    'get_payram_directories; resolve_passthrough_env; configure_external_database; resolve_passthrough_env; echo "MODE=$POSTGRES_SSLMODE"' \
-    "${creds}2\n$ca\n"
-  expect_rc 0
-  expect_output "MODE=verify-full"
-  if [[ "$(cat "$CASE_DIR/secret/install.key")" == "a key" && "$(file_mode "$CASE_DIR/secret/install.key")" == 600 ]]; then pass; else fail "the copy wrote through an old temporary link"; fi
-  if cmp -s "$ca" "$HOME_DIR/.payram-core/tls/db-ca.crt"; then pass; else fail "the CA certificate was not saved"; fi
+# An installer update of an external install with a CA file brings the updater's
+# env file in step, whether or not the newest updater could be installed.
+test_update_brings_the_updater_env_in_step() {
+  local envf
+  for outcome in installed failed; do
+    external_case "tls-update-updater-env-$outcome" require
+    envf="$CASE_DIR/updater.env"
+    printf 'UPDATER_PORT=2567\n' > "$envf"
+    data_folder_ca
+    local stub='install_payram_updater() { return 0; }'
+    [[ "$outcome" == failed ]] && stub='install_payram_updater() { return 1; }'
+    UPDATER_ENV_FILE="$envf" run_setup "tcp_check() { :; }; restart_updater_for_env() { echo RESTARTED; }; $stub; update_payram_container" "2\n\n" 3.14.0
+    expect_rc 0
+    if grep -qx "PGSSLROOTCERT=\"$HOME_DIR/.payram-core/tls/db-ca.crt\"" "$envf"; then pass; else fail "updater.env not in step: $(cat "$envf")"; fi
+    expect_output "RESTARTED"
+  done
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

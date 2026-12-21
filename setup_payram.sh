@@ -1006,10 +1006,8 @@ configure_external_database() {
       echo
     done
 
-    configure_database_tls
-
     print_color "blue" "🔍 Testing database connection..."
-    if test_postgres_connection; then
+    if select_database_tls; then
       print_color "green" "✅ Database connection successful!"
       print_color "gray" "PayRam will be able to connect to your database"
       break
@@ -1020,7 +1018,9 @@ configure_external_database() {
       print_color "gray" "  • Verify database name exists"
       print_color "gray" "  • Confirm username/password are correct"
       print_color "gray" "  • Check firewall settings (port $DB_PORT)"
-      print_color "gray" "  • TLS ($POSTGRES_SSLMODE): check that the server offers TLS, and for verify-full that the CA certificate and host name match"
+      if [[ -n "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        print_color "gray" "  • You set POSTGRES_SSLMODE=$INVOKED_POSTGRES_SSLMODE: the server must accept it (unset it to let the installer choose)"
+      fi
       echo
       read -e -p "Would you like to try again? (y/N): " retry
       [[ ! "$retry" =~ ^[Yy]$ ]] && exit 1
@@ -1051,78 +1051,155 @@ sslmode_allows_plaintext() {
   return 1
 }
 
-# install_database_ca SOURCE: checks SOURCE is a PEM certificate and copies it
-# to the data folder (atomically, so a half-written file is never read).
-install_database_ca() {
-  local src="$1" dest dir tmp
-  dest="$(database_ca_file)"
-  dir="$(dirname "$dest")"
-  if [[ ! -f "$src" ]]; then
-    print_color "red" "No file at $src"
+# select_database_tls: chooses the TLS mode of a new external database without
+# asking, by connecting with the strongest one first:
+#   - POSTGRES_SSLMODE given to this run (advanced): used as given, never weakened;
+#   - the CA certificate at tls/db-ca.crt in the data folder: verify-full, else
+#     require (which checks the chain against the file, so a certificate whose
+#     name does not match the host still connects). A file that does not match
+#     the server at all is an error, never a silent step down to plain text;
+#   - otherwise: require (always encrypted), and prefer only when the server
+#     offers no TLS at all, with a warning and the way to fix it.
+# Returns 1 when no mode connects (wrong login, host or port), with
+# POSTGRES_SSLMODE left at the first one tried.
+select_database_tls() {
+  local modes mode ca
+  ca="$(database_ca_file)"
+  if [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
+    # PayRam would refuse to connect with it (or ignore a link): say so now.
+    print_color "red" "❌ $ca is not a usable CA certificate: it must be one PEM file of its own (not a link)."
+    print_color "gray" "   Replace it with your provider's CA certificate, or remove it."
+    POSTGRES_SSLMODE="${INVOKED_POSTGRES_SSLMODE:-require}"
     return 1
   fi
-  if ! openssl x509 -in "$src" -noout >/dev/null 2>&1; then
-    print_color "red" "$src is not a PEM certificate (it should start with -----BEGIN CERTIFICATE-----)"
-    return 1
+  if [[ -n "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+    modes="$INVOKED_POSTGRES_SSLMODE"
+  elif usable_database_ca; then
+    modes="verify-full require"
+  else
+    modes="require prefer"
   fi
-  if [[ -L "$dir" || -L "$dest" ]]; then
-    print_color "red" "$dir or $dest is a link; remove it and run this again"
-    return 1
+  for mode in $modes; do
+    POSTGRES_SSLMODE="$mode"
+    if test_postgres_connection; then
+      report_database_tls
+      return 0
+    fi
+  done
+  if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] && usable_database_ca; then
+    POSTGRES_SSLMODE="prefer"
+    if test_postgres_connection; then
+      print_color "red" "❌ The CA certificate at $ca does not match your database's certificate."
+      print_color "gray" "   Replace it with your provider's CA certificate (PEM), or remove it to connect encrypted without it."
+      POSTGRES_SSLMODE="verify-full"
+      return 1
+    fi
   fi
-  [[ "$src" -ef "$dest" ]] && return 0
-  mkdir -p "$dir" && chmod 0755 "$dir" || return 1
-  # A fresh temporary file: never one that was already there (a link to a key
-  # would be overwritten, then opened to everyone).
-  tmp="$(mktemp "$dir/.db-ca.crt.XXXXXX")" || return 1
-  cat "$src" > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
-  log "SUCCESS" "Database CA certificate saved to $dest"
+  POSTGRES_SSLMODE="${modes%% *}"
+  return 1
 }
 
-# configure_database_tls: asks how the external database connection is
-# encrypted. A POSTGRES_SSLMODE given to this run is the default answer.
-configure_database_tls() {
-  local default="${INVOKED_POSTGRES_SSLMODE:-require}" choice ca_path
-  echo
-  print_color "bold" "🔒 Database connection encryption (TLS)"
-  print_color "blue" "1) require      Always encrypted, never plain text (recommended default)"
-  print_color "blue" "2) verify-full  Encrypted, and the server's certificate and name are checked"
-  print_color "gray" "                Needs your database's CA certificate (RDS, Cloud SQL, DigitalOcean,"
-  print_color "gray" "                Supabase give one), or a server certificate from a public CA"
-  print_color "blue" "3) disable      Not encrypted: only for a database on a private network you trust"
-  while true; do
-    if [[ "$ASSUME_YES" == true ]]; then
-      choice="$default"
-    else
-      read -e -p "Select option (1-3) [$default]: " choice
-      choice="${choice:-$default}"
-    fi
-    case "$choice" in
-      1|require) POSTGRES_SSLMODE="require" ;;
-      2|verify-full) POSTGRES_SSLMODE="verify-full" ;;
-      3|disable) POSTGRES_SSLMODE="disable" ;;
-      allow|prefer|verify-ca) POSTGRES_SSLMODE="$choice" ;;
-      *) print_color "red" "Invalid option. Please select 1-3."; continue ;;
-    esac
-    break
-  done
-  # The answer is final: a later resolve_passthrough_env must not put the
-  # run's environment back over it.
-  INVOKED_POSTGRES_SSLMODE="$POSTGRES_SSLMODE"
+# True when the data folder holds a CA certificate PayRam can use: a regular
+# file with one name (start-up refuses links), in PEM.
+usable_database_ca() {
+  local ca
+  ca="$(database_ca_file)"
+  [[ -f "$ca" && ! -L "$ca" && ! -L "$(dirname "$ca")" ]] || return 1
+  [[ -n "$(find "$ca" -maxdepth 0 -type f -links 1 2>/dev/null)" ]] || return 1
+  openssl x509 -in "$ca" -noout >/dev/null 2>&1
+}
 
-  if [[ "$POSTGRES_SSLMODE" == verify-* && "$ASSUME_YES" != true ]]; then
-    if [[ -f "$(database_ca_file)" ]]; then
-      print_color "gray" "Using the CA certificate already saved at $(database_ca_file)"
-    else
-      while true; do
-        read -e -p "Path to your database's CA certificate (PEM), or Enter to use this server's trusted CAs: " ca_path
-        [[ -z "$ca_path" ]] && break
-        install_database_ca "$ca_path" && break
-      done
+# One line on what the chosen mode protects, and the next step when it is not
+# the strongest.
+report_database_tls() {
+  case "$POSTGRES_SSLMODE" in
+    verify-full)
+      print_color "green" "🔒 Encrypted, and the server's certificate and name are verified (verify-full)" ;;
+    verify-ca)
+      print_color "green" "🔒 Encrypted, and the server's certificate is verified (verify-ca)" ;;
+    require)
+      if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] && usable_database_ca; then
+        print_color "yellow" "🔒 Encrypted, and the server's certificate is signed by your CA, but it is not issued to $DB_HOST: connect with the host name on the certificate for full verification"
+      else
+        print_color "green" "🔒 Encrypted, never plain text (require)"
+        print_color "gray" "   To also verify the server, save your provider's CA certificate as $(database_ca_file) and run this installer with --update"
+      fi ;;
+    *)
+      if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        print_color "yellow" "⚠️  Your database does not offer TLS, so the connection is not encrypted ($POSTGRES_SSLMODE)."
+        print_color "gray" "   Turn on TLS (SSL) at your database, then run this installer with --update and POSTGRES_SSLMODE=require."
+      else
+        print_color "yellow" "⚠️  With POSTGRES_SSLMODE=$POSTGRES_SSLMODE the connection can be unencrypted."
+      fi ;;
+  esac
+}
+
+# --- UPDATER BACKUPS OF AN EXTERNAL DATABASE ---
+# Every updater (v0.2.3 and later) runs pg_dump on this host with its own
+# environment, which it reads from /etc/payram/updater.env (systemd
+# EnvironmentFile, macOS launcher). One PGSSLROOTCERT line there makes an
+# updater of any version check the database the way PayRam does: with the data
+# folder's CA certificate, or for verify-ca/verify-full the system's CAs. This
+# script keeps that one line (marked) in step on every run; a PGSSLROOTCERT the
+# operator wrote there is left alone.
+UPDATER_ENV_FILE="${UPDATER_ENV_FILE:-/etc/payram/updater.env}"
+UPDATER_CA_MARKER="# Database CA for the updater's backups (kept in step by setup_payram.sh)"
+
+# The trust root the host's PostgreSQL tools need for this install, or nothing.
+host_database_ca_root() {
+  local line
+  database_is_bundled && return 0
+  while IFS= read -r line; do
+    case "$line" in PGSSLROOTCERT=*) printf '%s' "${line#PGSSLROOTCERT=}" ;; esac
+  done < <(host_database_tls_env)
+}
+
+# Restart the updater service so it reads its environment again (only when it runs).
+restart_updater_for_env() {
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet payram-updater 2>/dev/null; then
+    systemctl restart payram-updater
+  elif [[ -f /Library/LaunchDaemons/com.payram.updater.plist ]]; then
+    launchctl unload /Library/LaunchDaemons/com.payram.updater.plist 2>/dev/null || true
+    launchctl load /Library/LaunchDaemons/com.payram.updater.plist
+  fi
+}
+
+sync_updater_database_ca() {
+  local want current="" managed=false line prev="" tmp
+  [[ -f "$UPDATER_ENV_FILE" ]] || return 0
+  want="$(host_database_ca_root)"
+  if [[ "$want" == *'"'* || "$want" == *'$'* || "$want" == *'`'* || "$want" == *'\'* || "$want" == *$'\n'* ]]; then
+    log "WARN" "The database CA path $want cannot be written to $UPDATER_ENV_FILE; the updater's backups use its default"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ "$line" == PGSSLROOTCERT=* ]]; then
+      if [[ "$prev" == "$UPDATER_CA_MARKER" ]]; then
+        managed=true
+        current="${line#PGSSLROOTCERT=}"; current="${current%\"}"; current="${current#\"}"
+      else
+        log "INFO" "$UPDATER_ENV_FILE sets its own PGSSLROOTCERT; leaving it as it is"
+        return 0
+      fi
     fi
+    prev="$line"
+  done < "$UPDATER_ENV_FILE"
+  [[ "$current" == "$want" && ( -n "$want" || "$managed" == false ) ]] && return 0
+  tmp="$(mktemp "$UPDATER_ENV_FILE.XXXXXX")" || return 0
+  awk -v marker="$UPDATER_CA_MARKER" '
+    $0 == marker { skip = 1; next }
+    skip && /^PGSSLROOTCERT=/ { skip = 0; next }
+    { skip = 0; print }' "$UPDATER_ENV_FILE" > "$tmp"
+  if [[ -n "$want" ]]; then
+    printf '%s\nPGSSLROOTCERT="%s"\n' "$UPDATER_CA_MARKER" "$want" >> "$tmp"
   fi
-  if sslmode_allows_plaintext "$POSTGRES_SSLMODE"; then
-    print_color "red" "⚠️  With $POSTGRES_SSLMODE, passwords and payment data can cross the network unencrypted."
+  chmod 0600 "$tmp" && mv -f "$tmp" "$UPDATER_ENV_FILE" || { rm -f "$tmp"; return 0; }
+  if [[ -n "$want" ]]; then
+    log "INFO" "The updater's backups now check the database with $want ($UPDATER_ENV_FILE)"
+  else
+    log "INFO" "Removed the database CA line from $UPDATER_ENV_FILE (no longer needed)"
   fi
+  restart_updater_for_env || log "WARN" "Restart the PayRam Updater so its backups use the new setting"
 }
 
 # host_database_tls_env: the PGSSLMODE/PGSSLROOTCERT assignments (one per line)
@@ -4607,7 +4684,11 @@ install_payram_updater() {
 # new version and an older updater keeps updating it, so a failed updater
 # install is a warning (with the command to run) and the update still succeeds.
 install_updater_or_warn() {
-  install_payram_updater && return 0
+  if install_payram_updater; then
+    sync_updater_database_ca
+    return 0
+  fi
+  sync_updater_database_ca
   log "WARN" "PayRam is updated, but the latest PayRam Updater could not be installed. Dashboard updates keep working with the current one; install the latest with the command above."
   return 0
 }
@@ -5267,6 +5348,7 @@ main() {
     # so a failure ends the run non-zero, after the notices below.
     local updater_installed=true
     install_payram_updater || updater_installed=false
+  sync_updater_database_ca
 
     # Show firewall notice with AI prompt
     display_firewall_notice
