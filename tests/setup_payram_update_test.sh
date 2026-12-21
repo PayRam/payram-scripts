@@ -1826,7 +1826,43 @@ test_external_database_export_uses_the_ca_file() {
   set_config POSTGRES_SSLMODE verify-full
   run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
   expect_rc 0
-  expect_called '^docker exec payram sh -c ca="\$\{PAYRAM_DATA_DIR:-/root/payram\}/tls/db-ca.crt"; .*export PGSSLROOTCERT="\$ca"; .*export PGSSLROOTCERT=system; .*pg_dump'
+  expect_called '^docker exec payram sh -c ca="\$\{PAYRAM_DATA_DIR:-/root/payram\}/tls/db-ca.crt"; .*export PGSSLROOTCERT="\$ca"; .*verify-\*\) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt .*pg_dump'
+}
+
+# A config.env with no POSTGRES_SSLMODE line and no container to read it from
+# keeps prefer, what the installer always passed: never disable by omission.
+test_missing_saved_sslmode_keeps_prefer() {
+  new_case tls-no-saved-mode
+  write_config 3.14.0 "$WEB_PORTS"
+  sed -i.bak '/^POSTGRES_SSLMODE=/d' "$HOME_DIR/.payraminfo/config.env"
+  set_config DB_HOST db.example.com
+  add_key_file "$KEY" marker
+  add_image "$SECURITY_IMAGE"
+  # No container: the readiness check asks to continue (y), then keep 3.14.0.
+  run_setup 'tcp_check() { :; }; update_payram_container' "y\n2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE prefer
+  expect_config POSTGRES_SSLMODE prefer
+}
+
+# A run-environment mode is the default answer, never an override of the
+# operator's choice; an old temporary file in tls/ is never written through.
+test_tls_answer_is_final_and_ca_copy_is_safe() {
+  local creds="db.example.com\n5432\npayram\npayram\nsecret\n" ca
+  new_case tls-answer-final
+  fake_psql
+  ca="$CASE_DIR/my-ca.pem"
+  new_ca "$ca"
+  mkdir -p "$HOME_DIR/.payram-core/tls" "$CASE_DIR/secret"
+  echo "a key" > "$CASE_DIR/secret/install.key"; chmod 600 "$CASE_DIR/secret/install.key"
+  ln -s "$CASE_DIR/secret/install.key" "$HOME_DIR/.payram-core/tls/.db-ca.crt.tmp"
+  POSTGRES_SSLMODE=disable PATH="$CASE_DIR/bin:$PATH" run_setup \
+    'get_payram_directories; resolve_passthrough_env; configure_external_database; resolve_passthrough_env; echo "MODE=$POSTGRES_SSLMODE"' \
+    "${creds}2\n$ca\n"
+  expect_rc 0
+  expect_output "MODE=verify-full"
+  if [[ "$(cat "$CASE_DIR/secret/install.key")" == "a key" && "$(file_mode "$CASE_DIR/secret/install.key")" == 600 ]]; then pass; else fail "the copy wrote through an old temporary link"; fi
+  if cmp -s "$ca" "$HOME_DIR/.payram-core/tls/db-ca.crt"; then pass; else fail "the CA certificate was not saved"; fi
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

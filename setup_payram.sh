@@ -1071,8 +1071,10 @@ install_database_ca() {
   fi
   [[ "$src" -ef "$dest" ]] && return 0
   mkdir -p "$dir" && chmod 0755 "$dir" || return 1
-  tmp="$dir/.db-ca.crt.tmp"
-  cp "$src" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+  # A fresh temporary file: never one that was already there (a link to a key
+  # would be overwritten, then opened to everyone).
+  tmp="$(mktemp "$dir/.db-ca.crt.XXXXXX")" || return 1
+  cat "$src" > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
   log "SUCCESS" "Database CA certificate saved to $dest"
 }
 
@@ -1103,6 +1105,9 @@ configure_database_tls() {
     esac
     break
   done
+  # The answer is final: a later resolve_passthrough_env must not put the
+  # run's environment back over it.
+  INVOKED_POSTGRES_SSLMODE="$POSTGRES_SSLMODE"
 
   if [[ "$POSTGRES_SSLMODE" == verify-* && "$ASSUME_YES" != true ]]; then
     if [[ -f "$(database_ca_file)" ]]; then
@@ -1115,9 +1120,6 @@ configure_database_tls() {
       done
     fi
   fi
-  if [[ "$POSTGRES_SSLMODE" == verify-ca && ! -f "$(database_ca_file)" ]]; then
-    print_color "yellow" "verify-ca needs the database's CA certificate at $(database_ca_file)"
-  fi
   if sslmode_allows_plaintext "$POSTGRES_SSLMODE"; then
     print_color "red" "⚠️  With $POSTGRES_SSLMODE, passwords and payment data can cross the network unencrypted."
   fi
@@ -1125,7 +1127,7 @@ configure_database_tls() {
 
 # host_database_tls_env: the PGSSLMODE/PGSSLROOTCERT assignments (one per line)
 # for a PostgreSQL client run on this host against the external database: the
-# data folder's CA certificate, else, for verify-full, the system's CA bundle
+# data folder's CA certificate, else, for verify-ca/verify-full, the system's CA bundle
 # (the same CAs payram-core trusts then; a file path works with every libpq,
 # where "system" needs libpq 16 or newer).
 host_database_tls_env() {
@@ -1134,7 +1136,7 @@ host_database_tls_env() {
   ca="$(database_ca_file)"
   if [[ -f "$ca" && ! -L "$ca" ]]; then
     printf 'PGSSLROOTCERT=%s\n' "$ca"
-  elif [[ "${POSTGRES_SSLMODE:-}" == verify-full ]]; then
+  elif [[ "${POSTGRES_SSLMODE:-}" == verify-* ]]; then
     for bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
       if [[ -f "$bundle" ]]; then printf 'PGSSLROOTCERT=%s\n' "$bundle"; break; fi
     done
@@ -2378,6 +2380,9 @@ load_configuration() {
   
   resolve_install_key
   resolve_passthrough_env || return 1
+  # A config.env (and container) with no saved mode keeps what this script
+  # always passed before 3.15.
+  POSTGRES_SSLMODE="${POSTGRES_SSLMODE:-prefer}"
 
   log "SUCCESS" "Configuration loaded successfully"
   return 0
@@ -3197,8 +3202,9 @@ export_external_database() {
   log "INFO" "Your database is hosted separately ($DB_HOST). Backing it up while PayRam keeps running; a large one takes a while..."
   # shellcheck disable=SC2016
   # The TLS settings payram-core uses: the data folder's CA certificate, else
-  # for verify-full the system's CAs (libpq in the image is 16 or newer).
-  if (umask 077; docker exec payram sh -c 'ca="${PAYRAM_DATA_DIR:-/root/payram}/tls/db-ca.crt"; if [ -z "${PGSSLROOTCERT:-}" ] && [ -f "$ca" ] && [ ! -L "$ca" ]; then export PGSSLROOTCERT="$ca"; elif [ -z "${PGSSLROOTCERT:-}" ] && [ "${POSTGRES_SSLMODE:-}" = verify-full ]; then export PGSSLROOTCERT=system; fi; PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE="${POSTGRES_SSLMODE:-prefer}" exec pg_dump -Fc --lock-wait-timeout=60s -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE"' \
+  # for verify-ca/verify-full the system's CAs (the image's bundle file: libpq
+  # allows "system" with verify-full only).
+  if (umask 077; docker exec payram sh -c 'ca="${PAYRAM_DATA_DIR:-/root/payram}/tls/db-ca.crt"; if [ -z "${PGSSLROOTCERT:-}" ] && [ -f "$ca" ] && [ ! -L "$ca" ]; then export PGSSLROOTCERT="$ca"; elif [ -z "${PGSSLROOTCERT:-}" ]; then case "${POSTGRES_SSLMODE:-}" in verify-*) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt ;; esac; fi; PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE="${POSTGRES_SSLMODE:-prefer}" exec pg_dump -Fc --lock-wait-timeout=60s -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE"' \
       > "$UPDATE_BACKUP_DIR/database.dump" 2> "$UPDATE_BACKUP_DIR/database.log"); then
     log "SUCCESS" "Database backup: $UPDATE_BACKUP_DIR/database.dump"
     return 0
