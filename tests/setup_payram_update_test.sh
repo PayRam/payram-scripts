@@ -57,11 +57,13 @@ new_case() {
   : > "$STATE/calls"
 }
 
-# add_container IMAGE "PORT TOKENS" [stopped]
+# add_container IMAGE "PORT TOKENS" [stopped]. Its environment holds
+# POSTGRES_SSLMODE=prefer, as every container this installer started has.
 add_container() {
   local token
   mkdir -p "$STATE/container"
   printf '%s' "$1" > "$STATE/container/image"
+  printf 'POSTGRES_SSLMODE=prefer\n' > "$STATE/container/env"
   : > "$STATE/container/ports"
   for token in $2; do printf '%s\n' "$token" >> "$STATE/container/ports"; done
   if [[ "${3:-running}" == "running" ]]; then touch "$STATE/container/running"; fi
@@ -1671,6 +1673,160 @@ test_version_update_refuses_a_folder_without_the_database() {
   expect_output "would start empty"
   expect_not_called '^docker stop'
   expect_container "$V312" running
+}
+
+# --- external database TLS ----------------------------------------------------
+
+# external_case NAME MODE: a v3.14 install on an external database saved with MODE.
+external_case() {
+  new_case "$1"
+  write_config 3.14.0 "$WEB_PORTS"
+  set_config DB_HOST db.example.com
+  set_config POSTGRES_SSLMODE "$2"
+  add_key_file "$KEY" marker
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  printf 'POSTGRES_SSLMODE=%s\nPOSTGRES_HOST=db.example.com\n' "$2" > "$STATE/container/env"
+  add_image "$SECURITY_IMAGE"
+}
+
+# An existing install keeps its saved mode (new options stay off for it), and an
+# external database on a mode that can fall back to plain text is warned about
+# with the one-line fix. The fix, run as printed, moves it to require.
+test_external_database_keeps_its_mode_and_is_warned() {
+  external_case tls-existing-prefer prefer
+  run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE prefer
+  expect_config POSTGRES_SSLMODE prefer
+  expect_output "can be unencrypted (POSTGRES_SSLMODE=prefer)"
+  expect_output "sudo env POSTGRES_SSLMODE=require bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --update'"
+  expect_called "^docker restart payram"
+
+  POSTGRES_SSLMODE=require run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE require
+  expect_config POSTGRES_SSLMODE require
+  expect_called "^docker run .* -e POSTGRES_SSLMODE( |$)"
+  expect_no_output "can be unencrypted"
+
+  # The next update, with nothing in the environment, keeps require.
+  run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE require
+  expect_no_output "can be unencrypted"
+
+  for mode in disable allow; do
+    external_case "tls-existing-$mode" "$mode"
+    run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+    expect_rc 0
+    expect_output "can be unencrypted (POSTGRES_SSLMODE=$mode)"
+  done
+}
+
+# The bundled database is unchanged: prefer, no warning, and a mode that needs TLS
+# (which it does not use) is refused before anything changes.
+test_bundled_database_tls_is_unchanged() {
+  new_case tls-bundled
+  write_config 3.14.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  add_image "$SECURITY_IMAGE"
+  run_update "2\n\n" 3.14.0
+  expect_rc 0
+  expect_no_output "can be unencrypted"
+  expect_container_env POSTGRES_SSLMODE prefer
+  POSTGRES_SSLMODE=verify-full run_update "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "the bundled database does not use"
+  expect_not_called "^docker (stop|rm|run|restart)"
+  expect_config POSTGRES_SSLMODE prefer
+}
+
+# Only the six libpq modes are accepted; config.env is sourced as root.
+test_database_sslmode_value_is_checked() {
+  external_case tls-bad-mode prefer
+  for bad in 'required' 'require"; touch x; "' '$(id)'; do
+    POSTGRES_SSLMODE="$bad" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+    expect_rc 1
+    expect_output "POSTGRES_SSLMODE must be one of"
+    expect_not_called "^docker (stop|rm|run|restart)"
+    expect_config POSTGRES_SSLMODE prefer
+  done
+}
+
+# fake_psql: a psql that records the TLS settings it was started with.
+fake_psql() {
+  mkdir -p "$CASE_DIR/bin"
+  cat > "$CASE_DIR/bin/psql" <<EOF
+#!/bin/bash
+env | grep -E '^PGSSL' | sort > "$CASE_DIR/psql-env"
+exit 0
+EOF
+  chmod +x "$CASE_DIR/bin/psql"
+}
+expect_psql_env() {
+  local actual
+  actual="$(tr '\n' ' ' < "$CASE_DIR/psql-env" 2>/dev/null | sed 's/ *$//')"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "psql ran with '$actual', expected '$1'"; fi
+}
+# new_ca FILE: a self-signed CA certificate.
+new_ca() {
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CASE_DIR/ca.key" -out "$1" -days 2 -subj "/CN=test database CA" >/dev/null 2>&1
+}
+
+# A new external database: require by default (encrypted, never plain text), and
+# verify-full with the database's CA certificate, which is checked, kept in the
+# data folder for every update, and used by the connection test.
+test_new_external_database_asks_for_tls() {
+  local creds="db.example.com\n5432\npayram\npayram\nsecret\n" ca
+  new_case tls-new-default
+  fake_psql
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "$creds\n"
+  expect_rc 0
+  expect_output "MODE=require"
+  expect_psql_env "PGSSLMODE=require"
+
+  new_case tls-new-verify-full
+  fake_psql
+  ca="$CASE_DIR/my-ca.pem"
+  new_ca "$ca"
+  echo "not a certificate" > "$CASE_DIR/junk.pem"
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' \
+    "${creds}2\n$CASE_DIR/missing.pem\n$CASE_DIR/junk.pem\n$ca\n"
+  expect_rc 0
+  expect_output "MODE=verify-full"
+  expect_output "No file at $CASE_DIR/missing.pem"
+  expect_output "is not a PEM certificate"
+  if cmp -s "$ca" "$HOME_DIR/.payram-core/tls/db-ca.crt"; then pass; else fail "the CA certificate was not saved to the data folder"; fi
+  if [[ "$(file_mode "$HOME_DIR/.payram-core/tls/db-ca.crt")" == 644 ]]; then pass; else fail "the CA certificate is not 0644"; fi
+  expect_psql_env "PGSSLMODE=verify-full PGSSLROOTCERT=$HOME_DIR/.payram-core/tls/db-ca.crt"
+
+  # verify-full with no CA file: the system's CA bundle (what payram-core trusts then).
+  new_case tls-new-verify-full-system
+  fake_psql
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "${creds}2\n\n"
+  expect_rc 0
+  expect_output "MODE=verify-full"
+  if grep -q -E '^PGSSLROOTCERT=/etc/(ssl|pki)/' "$CASE_DIR/psql-env"; then pass; else fail "no system CA bundle for verify-full: $(cat "$CASE_DIR/psql-env")"; fi
+
+  # disable is still possible (a private network), with a warning.
+  new_case tls-new-disable
+  fake_psql
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "${creds}3\n"
+  expect_rc 0
+  expect_output "MODE=disable"
+  expect_output "can cross the network unencrypted"
+}
+
+# The update's own backup of an external database runs pg_dump in the container
+# with the TLS settings payram-core uses.
+test_external_database_export_uses_the_ca_file() {
+  new_update_case tls-export
+  set_config DB_HOST db.example.com
+  set_config POSTGRES_SSLMODE verify-full
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_called '^docker exec payram sh -c ca="\$\{PAYRAM_DATA_DIR:-/root/payram\}/tls/db-ca.crt"; .*export PGSSLROOTCERT="\$ca"; .*export PGSSLROOTCERT=system; .*pg_dump'
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
