@@ -1087,8 +1087,10 @@ select_database_tls() {
     fi
   done
   if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] && usable_database_ca; then
-    POSTGRES_SSLMODE="prefer"
-    if test_postgres_connection; then
+    # Does the server answer without the file? (libpq checks a CA file even
+    # under prefer, so the probe leaves it out.)
+    POSTGRES_SSLMODE="require"
+    if SKIP_DATABASE_CA=true test_postgres_connection; then
       print_color "red" "❌ The CA certificate at $ca does not match your database's certificate."
       print_color "gray" "   Replace it with your provider's CA certificate (PEM), or remove it to connect encrypted without it."
       POSTGRES_SSLMODE="verify-full"
@@ -1211,7 +1213,7 @@ host_database_tls_env() {
   local ca bundle
   printf 'PGSSLMODE=%s\n' "${POSTGRES_SSLMODE:-prefer}"
   ca="$(database_ca_file)"
-  if [[ -f "$ca" && ! -L "$ca" ]]; then
+  if [[ -f "$ca" && ! -L "$ca" && "${SKIP_DATABASE_CA:-}" != true ]]; then
     printf 'PGSSLROOTCERT=%s\n' "$ca"
   elif [[ "${POSTGRES_SSLMODE:-}" == verify-* ]]; then
     for bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
@@ -1230,6 +1232,41 @@ warn_database_tls() {
   print_color "yellow" "   To encrypt it (no plain-text fallback), run:"
   print_color "gray" "   sudo env POSTGRES_SSLMODE=require bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'"
   print_color "gray" "   For verify-full, first copy your database's CA certificate to $(database_ca_file)"
+}
+
+# check_database_tls_before_update: an update must not leave PayRam unable to
+# reach its external database. When the TLS settings PayRam will start with
+# differ from the running container's (a new POSTGRES_SSLMODE, or a CA file in
+# the data folder), they are tried from this host first. If they fail where
+# the current ones work, the update stops before anything is changed. If this
+# host cannot reach the database either way (a private Docker network, say),
+# it cannot judge and the update goes on, with a note.
+check_database_tls_before_update() {
+  local wanted current ca
+  database_is_bundled && return 0
+  wanted="${POSTGRES_SSLMODE:-prefer}"
+  current="$(detect_container_env_value POSTGRES_SSLMODE)"
+  ca="$(database_ca_file)"
+  if [[ "$wanted" == "${current:-$wanted}" && ! -e "$ca" && ! -L "$ca" ]]; then
+    return 0
+  fi
+  if [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
+    log "ERROR" "$ca is not a usable CA certificate (one PEM file of its own, not a link): PayRam would not reach your database with it. Replace it with your provider's CA certificate or remove it, then run this again. Nothing was changed."
+    return 1
+  fi
+  if test_postgres_connection; then
+    return 0
+  fi
+  if POSTGRES_SSLMODE="${current:-prefer}" SKIP_DATABASE_CA=true test_postgres_connection; then
+    if [[ -e "$ca" ]]; then
+      log "ERROR" "Your database refuses POSTGRES_SSLMODE=$wanted with the CA certificate $ca (it works as it is now). Check that the file is your provider's CA certificate and that $DB_HOST is the name on the server's certificate, or remove the file. Nothing was changed."
+    else
+      log "ERROR" "Your database refuses POSTGRES_SSLMODE=$wanted (it works as it is now, with ${current:-prefer}): turn on TLS (SSL) at the database first. Nothing was changed."
+    fi
+    return 1
+  fi
+  log "WARN" "Could not reach your database from this host to check its TLS settings; PayRam will use POSTGRES_SSLMODE=$wanted"
+  return 0
 }
 
 # The bundled database has no TLS (it is reached over the container's
@@ -3372,6 +3409,7 @@ update_payram_container() {
   fi
   
   check_bundled_database_sslmode || return 1
+  check_database_tls_before_update || return 1
 
   # Validate upgrade readiness
   if ! validate_upgrade_readiness; then

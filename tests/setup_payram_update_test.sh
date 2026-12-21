@@ -53,8 +53,10 @@ new_case() {
   CASE_DIR="$WORK_DIR/$CASE"
   STATE="$CASE_DIR/docker"
   HOME_DIR="$CASE_DIR/home"
-  mkdir -p "$STATE/images" "$HOME_DIR/.payraminfo"
+  mkdir -p "$STATE/images" "$HOME_DIR/.payraminfo" "$CASE_DIR/bin"
   : > "$STATE/calls"
+  # psql never reaches the network: a case that needs a server writes its own.
+  printf '#!/bin/bash\nexit 2\n' > "$CASE_DIR/bin/psql"; chmod +x "$CASE_DIR/bin/psql"
 }
 
 # add_container IMAGE "PORT TOKENS" [stopped]. Its environment holds
@@ -142,7 +144,7 @@ add_container_env() {
 run_setup() {
   : > "$STATE/calls"
   # shellcheck disable=SC2059
-  printf "$2" | FAKE_DOCKER_STATE="$STATE" PATH="$TESTS_DIR/fake-bin:$PATH" "$BASH_BIN" -c '
+  printf "$2" | FAKE_DOCKER_STATE="$STATE" PATH="$CASE_DIR/bin:$TESTS_DIR/fake-bin:$PATH" "$BASH_BIN" -c '
     set -euo pipefail
     source "$1"
     sleep() { :; }
@@ -1687,6 +1689,8 @@ external_case() {
   add_container "$SECURITY_IMAGE" "$WEB_PORTS"
   printf 'POSTGRES_SSLMODE=%s\nPOSTGRES_HOST=db.example.com\n' "$2" > "$STATE/container/env"
   add_image "$SECURITY_IMAGE"
+  # A stand-in psql (a server that takes every mode): no test reaches the network.
+  fake_psql disable allow prefer require verify-ca verify-full
 }
 
 # An existing install keeps its saved mode (new options stay off for it), and an
@@ -1849,13 +1853,17 @@ test_new_external_database_verifies_with_the_ca_file() {
   expect_psql_attempts "verify-full require"
   expect_output "not issued to db.example.com"
 
+  # The server accepts require, but only without the (wrong) CA file: the fake
+  # psql refuses any attempt that names it, as libpq does.
   new_case tls-auto-wrong-ca
   data_folder_ca
-  fake_psql prefer
+  fake_psql require
+  sed -i.bak 's|^grep -qx|[[ -z "${PGSSLROOTCERT:-}" ]] \&\& grep -qx|' "$CASE_DIR/bin/psql"
   run_external_setup "n\n"
   expect_rc 1
   expect_output "does not match your database's certificate"
-  expect_psql_attempts "verify-full require prefer"
+  expect_psql_attempts "verify-full require require"
+  expect_psql_env "PGSSLMODE=require"
 
   new_case tls-auto-junk-ca
   mkdir -p "$HOME_DIR/.payram-core/tls"
@@ -1998,6 +2006,59 @@ test_update_brings_the_updater_env_in_step() {
     if grep -qx "PGSSLROOTCERT=\"$HOME_DIR/.payram-core/tls/db-ca.crt\"" "$envf"; then pass; else fail "updater.env not in step: $(cat "$envf")"; fi
     expect_output "RESTARTED"
   done
+}
+
+# An update never leaves PayRam unable to reach its database: new TLS settings
+# (a mode from the fix command, a CA file put in later) are tried from the host
+# first, and the update stops before anything changes when they fail where the
+# current settings work. With no TLS change, nothing is tried (as before).
+test_update_checks_new_tls_settings_first() {
+  external_case tls-preflight-no-change prefer
+  fake_psql
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_psql_attempts ""
+
+  external_case tls-preflight-ok prefer
+  fake_psql require prefer
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_psql_attempts "require"
+  expect_container_env POSTGRES_SSLMODE require
+
+  external_case tls-preflight-server-without-tls prefer
+  fake_psql prefer
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "turn on TLS (SSL) at the database first. Nothing was changed."
+  expect_not_called "^docker (stop|rm|run|restart)"
+  expect_container_env POSTGRES_SSLMODE prefer
+  expect_config POSTGRES_SSLMODE prefer
+
+  external_case tls-preflight-wrong-ca require
+  data_folder_ca
+  fake_psql require
+  sed -i.bak 's|^grep -qx|[[ -z "${PGSSLROOTCERT:-}" ]] \&\& grep -qx|' "$CASE_DIR/bin/psql"
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "refuses POSTGRES_SSLMODE=require with the CA certificate"
+  expect_not_called "^docker (stop|rm|run|restart)"
+
+  external_case tls-preflight-junk-ca require
+  mkdir -p "$HOME_DIR/.payram-core/tls"; echo junk > "$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql require
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "is not a usable CA certificate"
+  expect_not_called "^docker (stop|rm|run|restart)"
+
+  # This host cannot reach the database at all: it cannot judge, so the update goes on.
+  external_case tls-preflight-unreachable prefer
+  fake_psql
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_output "Could not reach your database from this host"
+  expect_container_env POSTGRES_SSLMODE require
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
