@@ -1120,6 +1120,13 @@ usable_database_ca() {
   fi
 }
 
+# PayRam's own user must be able to read the file; root always can.
+everyone_can_read_database_ca() {
+  local ca
+  ca="$(database_ca_file)"
+  [[ -n "$(find "$ca" -maxdepth 0 -perm -004 2>/dev/null)" && -n "$(find "$(dirname "$ca")" -maxdepth 0 -perm -001 2>/dev/null)" ]]
+}
+
 # One line on what the chosen mode protects, and the next step when it is not
 # the strongest.
 report_database_tls() {
@@ -1160,6 +1167,9 @@ UPDATER_CA_MARKER="# Database CA for the updater's backups (kept in step by setu
 host_database_ca_root() {
   local line
   database_is_bundled && return 0
+  # PayRam has a CA setting of its own: the updater finds that file by itself,
+  # and a line here would point it at another one.
+  [[ -n "${PGSSLROOTCERT:-}" ]] && return 0
   while IFS= read -r line; do
     case "$line" in PGSSLROOTCERT=*) printf '%s' "${line#PGSSLROOTCERT=}" ;; esac
   done < <(host_database_tls_env)
@@ -1315,6 +1325,10 @@ check_database_tls_before_update() {
   fi
   if ! sslmode_allows_plaintext "$wanted" && [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
     log "ERROR" "$ca is not a usable CA certificate (one PEM file of its own, not a link): PayRam would not reach your database with it. Replace it with your provider's CA certificate or remove it, then run this again. Nothing was changed."
+    return 1
+  fi
+  if ! sslmode_allows_plaintext "$wanted" && [[ -e "$ca" ]] && ! everyone_can_read_database_ca; then
+    log "ERROR" "PayRam does not run as root and cannot read $ca. Run this, then try again: sudo chmod 755 $(dirname "$ca") && sudo chmod 644 $ca. Nothing was changed."
     return 1
   fi
   if database_probe "$wanted"; then
@@ -3616,7 +3630,7 @@ connect_with_new_image() {
       -e POSTGRES_DATABASE="$DB_NAME" -e POSTGRES_USERNAME="$DB_USER" \
       -v "$PAYRAM_CORE_DIR":/root/payram:ro --tmpfs /root/payram/log:mode=1777 \
       "$image" check-database 2>&1 >/dev/null
-  ) | grep -a '^check-database: ' | sed 's/^check-database: //' | head -1
+  ) | awk '/^check-database: / { on = 1; sub(/^check-database: /, "") } on { gsub(/[[:space:]]+/, " "); sub(/^ /, ""); printf "%s%s", sep, $0; sep = " " }' | cut -c1-600
   return "${PIPESTATUS[0]}"
 }
 
@@ -3627,8 +3641,16 @@ check_database_with_new_image() {
   local version reason
   if database_is_bundled; then return 0; fi
   version="$(payram_image_version "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}")"
-  # Older versions have no such command and do not know tls/db-ca.crt.
-  if [[ -z "$version" ]] || version_is_below "$version" "$DATABASE_CHECK_VERSION"; then return 0; fi
+  if [[ -z "$version" ]]; then return 0; fi
+  if version_is_below "$version" "$DATABASE_CHECK_VERSION"; then
+    # Older versions have no such command and do not read tls/db-ca.crt: what
+    # psql verified with that file, PayRam would refuse.
+    if [[ "${POSTGRES_SSLMODE:-}" == verify-* && -z "${PGSSLROOTCERT:-}" && -e "$(database_ca_file)" ]]; then
+      log "ERROR" "PayRam $version does not use the CA certificate $(database_ca_file); that needs PayRam $DATABASE_CHECK_VERSION or later. Install a later version, or run this again with POSTGRES_SSLMODE=require (encrypted, without checking the certificate)."
+      return 1
+    fi
+    return 0
+  fi
   log "INFO" "Checking that PayRam $version reaches your database..."
   if reason="$(connect_with_new_image)"; then return 0; fi
   if [[ "${1:-}" == new-install && -z "${INVOKED_POSTGRES_SSLMODE:-}" && "$POSTGRES_SSLMODE" == verify-full ]]; then
@@ -3803,9 +3825,6 @@ deploy_payram_container_update() {
 # Recreate PayRam container with updated env — data is NEVER deleted (no docker rm -v)
 reconfigure_container() {
   log "INFO" "Recreating PayRam container with updated configuration..."
-  # As an update does: never a weaker connection than PayRam runs with now.
-  check_database_tls_before_update || return 1
-
   # Save the install key to keys/install.key before anything is stopped.
   persist_install_key || return 1
 
@@ -4111,6 +4130,10 @@ configure_ssl_update() {
   # the version the container runs, not an older one config.env recorded.
   build_publish_args
   sync_image_tag_from_container
+  # As an update does: never a weaker connection than PayRam runs with now, and
+  # one PayRam can use. Here, because the steps below stop PayRam.
+  check_database_tls_before_update || return 1
+  check_database_with_new_image || return 1
 
   local current_domain
   current_domain=$(get_current_ssl_domain)

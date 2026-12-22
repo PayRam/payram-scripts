@@ -1956,6 +1956,11 @@ test_updater_env_follows_the_database_ca() {
   UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "$sync" ""
   if grep -q -E '^PGSSLROOTCERT="/etc/(ssl|pki)/' "$envf"; then pass; else fail "no system bundle line: $(cat "$envf")"; fi
 
+  # A container with a CA setting of its own: no line, or it would win over that file.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "PGSSLROOTCERT=/root/payram/rds.pem; $sync" ""
+  if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "the line hides the container's own CA: $(cat "$envf")"; else pass; fi
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "$sync" ""
+
   # The bundled database: no line.
   UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=prefer run_setup 'get_payram_directories; restart_updater_for_env() { echo RESTARTED; }; DB_HOST=localhost; sync_updater_database_ca' ""
   if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "a bundled install got a CA line"; else pass; fi
@@ -2122,7 +2127,7 @@ test_update_asks_payrams_own_database_client() {
   add_image "$new_image"; add_image_version "$new_image" 3.15.0
   FAKE_DATABASE_ACCEPTS="require" run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
   expect_rc 1
-  expect_output "PayRam 3.15.0 cannot connect to your database: failed to connect: x509: certificate relies on legacy Common Name"
+  expect_output "PayRam 3.15.0 cannot connect to your database: failed to connect to \`user=payram database=payram\`: db.example.com:5432: tls error: x509: certificate relies on legacy Common Name"
   expect_output "Nothing was changed: PayRam keeps running as it was."
   expect_not_called "^docker (stop|rm|rename|restart)"
   expect_container_env POSTGRES_SSLMODE verify-full
@@ -2135,11 +2140,38 @@ test_update_asks_payrams_own_database_client() {
   expect_rc 0
   expect_container_env POSTGRES_SSLMODE verify-full
 
-  # An older image has no such command.
-  external_case tls-own-client-older-image verify-full
-  data_folder_ca
+  # An older image has no such command, and does not read the CA file.
+  external_case tls-own-client-older-image require
   run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
   expect_not_called "check-database"
+}
+
+# What psql verified with tls/db-ca.crt, a version before 3.15 would refuse.
+test_older_version_refuses_the_ca_file() {
+  local check='IMAGE_TAG=3.14.0; DB_HOST=db.example.com; get_payram_directories; check_database_with_new_image && rc=0 || rc=$?; echo "RC=$rc"' mode
+  for mode in verify-full verify-ca require; do
+    new_case "tls-older-image-$mode"
+    add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
+    data_folder_ca
+    run_setup "POSTGRES_SSLMODE=$mode; $check" ""
+    if [[ "$mode" == require ]]; then expect_output "RC=0"; else expect_output "RC=1"; expect_output "needs PayRam 3.15.0 or later"; fi
+  done
+}
+
+# PayRam's own user must be able to read the CA file; root always can, so no
+# connection test made as root shows it.
+test_update_refuses_a_ca_file_payram_cannot_read() {
+  local part
+  for part in file folder; do
+    external_case "tls-ca-private-$part" verify-full
+    data_folder_ca
+    if [[ "$part" == file ]]; then chmod 600 "$HOME_DIR/.payram-core/tls/db-ca.crt"; else chmod 700 "$HOME_DIR/.payram-core/tls"; fi
+    run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+    expect_rc 1
+    expect_output "sudo chmod 755 $HOME_DIR/.payram-core/tls && sudo chmod 644 $HOME_DIR/.payram-core/tls/db-ca.crt"
+    expect_not_called "^docker (stop|rm|rename|restart)"
+  done
 }
 
 # A new install that chose verify-full with psql steps down to verify-ca when the
@@ -2183,13 +2215,23 @@ test_new_mode_is_tried_when_the_container_has_none() {
   expect_not_called "^docker (stop|rm|run|restart)"
 }
 
-# The SSL wizard recreates the container too: never with a weaker connection.
-test_ssl_wizard_keeps_the_stronger_mode() {
+# The SSL wizard recreates the container too: never with a weaker connection, nor
+# with one PayRam cannot use. Its steps stop PayRam, so this comes before them.
+test_ssl_wizard_checks_the_database_first() {
+  local wizard='uname() { echo Linux; }; detect_system_info() { :; }; reconfigure_container() { echo "RECREATED WITH $POSTGRES_SSLMODE"; }; configure_ssl_update_remove() { reconfigure_container; }; configure_ssl_update'
   external_case tls-wizard-keeps-mode require
   set_config POSTGRES_SSLMODE prefer
-  run_setup 'get_payram_directories; load_configuration >/dev/null; reconfigure_container' ""
-  expect_rc 0
-  expect_container_env POSTGRES_SSLMODE require
+  run_setup "$wizard" "3\n"
+  expect_output "RECREATED WITH require"
+
+  external_case tls-wizard-refused verify-full
+  data_folder_ca
+  printf 'payramapp/payram:3.15.0' > "$STATE/container/image"
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  FAKE_DATABASE_ACCEPTS="require" run_setup "$wizard" "3\n"
+  expect_rc 1
+  expect_output "cannot connect to your database"
+  expect_no_output "RECREATED"
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
