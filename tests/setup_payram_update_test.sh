@@ -2198,6 +2198,38 @@ test_undo_never_starts_on_half_restored_data() {
   expect_not_called '^docker run'
 }
 
+# No cron is a warning, never the end of an install.
+test_new_install_goes_on_without_cron() {
+  new_case install-no-cron; certificate_tools
+  NO_CRON=1 run_setup "$CERT"' OS_FAMILY=debian; install_certbot() { :; }; generate_letsencrypt_cert() { :; }; configure_ssl_letsencrypt; echo "went on with $SSL_CERT_PATH"' "pay.example.com\na@example.com\ny\n"
+  expect_rc 0
+  expect_output "NOT renewed by itself"
+  expect_output "went on with /etc/letsencrypt/live/pay.example.com"
+}
+
+# The updater and this script never change PayRam at the same time.
+test_update_and_updater_never_overlap() {
+  command -v flock >/dev/null 2>&1 || return 0   # macOS: no updater service there
+  local setup='UPDATER_ENV_FILE="$2/updater.env"; tcp_check() { :; };'
+  new_update_case updater-busy
+  mkdir "$CASE_DIR/state"; echo "STATE_DIR=$CASE_DIR/state" > "$CASE_DIR/updater.env"
+  (flock 9; sleep 20) 9>>"$CASE_DIR/state/container.lock" &
+  local holder=$!; sleep 1
+  run_setup "${setup//\$2/$CASE_DIR}"' update_payram_container' "1\n\n" 3.14.0
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  expect_rc 1
+  expect_output "still being updated. Nothing was changed"
+  expect_not_called '^docker (stop|rm|run)'
+
+  new_update_case updater-idle
+  mkdir "$CASE_DIR/state"; echo "STATE_DIR=$CASE_DIR/state" > "$CASE_DIR/updater.env"
+  run_setup "${setup//\$2/$CASE_DIR}"' docker() { if [[ "$1" == stop ]]; then if flock -n '"$CASE_DIR"'/state/container.lock true; then echo "NOT HELD" >&2; else echo "held at the stop" >&2; fi; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_output "held at the stop"
+  expect_no_output "NOT HELD"
+  if flock -n "$CASE_DIR/state/container.lock" true; then pass; else fail "the lock is still held"; fi
+}
+
 # The new version cannot even be started: back at once, not after ten minutes.
 test_update_goes_back_at_once_when_the_start_fails() {
   new_update_case start-refused
@@ -2229,6 +2261,155 @@ test_a_first_install_that_did_not_start_goes_on() {
   run_setup 'UNATTENDED=true; ASSUME_YES=true; docker rm -f payram; update_payram_container' "" 3.14.0
   expect_rc 0
   expect_container payramapp/payram:3.14.0 running
+}
+
+# --- the certificate's renewal (with real certbot and PayRam: tests/https) ---
+
+# certificate_tools: the real script in this case's folder, with a stand-in
+# certbot that runs the hooks only when $DUE is set and fails when $FAILS is.
+certificate_tools() {
+  cat > "$CASE_DIR/bin/certbot" <<'EOF'
+#!/bin/bash
+echo "certbot $*" >> "$FAKE_DOCKER_STATE/calls"
+while [[ $# -gt 0 ]]; do case "$1" in --pre-hook) pre="$2"; shift ;; --post-hook) post="$2"; shift ;; esac; shift; done
+[[ -n "${DUE:-}" ]] || exit 0
+$pre; echo "port 80 free: $([[ -f "$FAKE_DOCKER_STATE/container/running" ]] && echo no || echo yes)" >> "$FAKE_DOCKER_STATE/calls"
+$post; [[ -z "${FAILS:-}" ]]
+EOF
+  chmod +x "$CASE_DIR/bin/certbot"
+  CERT='CERTIFICATE_SCRIPT="$2/payram-certificate"; CERTIFICATE_JOB="$2/job"; CERTIFICATE_JOB_ALPINE="$2/no-alpine"; CERTIFICATE_STOPPED="$2/payram-certificate.stopped"; ensure_cron() { [[ -z "${NO_CRON:-}" ]]; }; cron_runs() { ensure_cron; };
+    certificate_script_real="$(certificate_script)"; certificate_script() { printf "%s\n" "${certificate_script_real//\/var\/lib/$2}"; };'
+  CERT="${CERT//\$2/$CASE_DIR}"
+}
+
+test_renewal_pauses_payram_only_when_due() {
+  new_update_case renew-due; certificate_tools
+  DUE=1 run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_called 'port 80 free: yes'
+  expect_order '^docker stop' '^docker start payram'
+  expect_container "$V312" running
+  if grep -q "root $CASE_DIR/payram-certificate renew pay.example.com$" "$CASE_DIR/job"; then pass; else fail "no daily job"; fi
+
+  new_update_case renew-not-due; certificate_tools
+  run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_not_called '^docker (stop|start)'
+
+  new_update_case renew-fails; certificate_tools
+  DUE=1 FAILS=1 run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  if [[ "$RC" != 0 ]]; then pass; else fail "a failed renewal ends with 0"; fi
+  expect_container "$V312" running
+}
+
+# An update stops PayRam to copy its data: a renewal then must not start it.
+test_renewal_never_starts_payram_it_did_not_stop() {
+  new_update_case renew-during-update; certificate_tools
+  DUE=1 run_setup "$CERT"' setup_certbot_renewal pay.example.com; docker stop payram; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_not_called '^docker start'
+
+  new_update_case renew-after-power-loss; certificate_tools
+  run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" stop; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_container "$V312" running
+}
+
+# Which certificates --update repairs: those this installer made. $1 of the
+# case: SSL_MODE; $2: how certbot's record says it was made (- for no record).
+test_update_repairs_only_our_own_certificates() {
+  # Reads the case's own record instead of /etc/letsencrypt/renewal, with the real patterns.
+  local repair='get_payram_directories; load_configuration;
+    grep() { local a=(); for x; do a+=("${x/\/etc\/letsencrypt\/renewal/$RECORDS}"); done; command grep "${a[@]}"; };
+    openssl() { [[ "$*" != *checkend* || -z "${ENDS_SOON:-}" ]]; }; repair_certificate_renewal'
+  record() { mkdir -p "$CASE_DIR/records"; export RECORDS="$CASE_DIR/records"; [[ "$1" == - ]] || printf '[renewalparams]\nauthenticator = %s\n%s\n' "$1" "${2:-}" > "$RECORDS/pay.example.com.conf"; }
+  local mode record expected
+  while read -r mode record expected; do
+    new_update_case "repair-$mode-$record"; certificate_tools
+    set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+    [[ "$mode" == old ]] || set_config SSL_MODE "$mode"   # before 2026 the mode was not saved
+    record "$record"; run_setup "$CERT $repair" ""
+    expect_rc 0
+    if [[ "$expected" == repaired ]]; then expect_config SSL_MODE letsencrypt; expect_called 'certbot renew --cert-name pay.example.com .*--dry-run'
+    else expect_not_called '^certbot'; if [[ -e "$CASE_DIR/job" ]]; then fail "a job was made"; else pass; fi; fi
+  done <<'EOF'
+letsencrypt standalone repaired
+old standalone repaired
+custom standalone untouched
+letsencrypt webroot untouched
+old - untouched
+EOF
+  new_update_case repair-twice; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+  record standalone; run_setup "$CERT $repair; repair_certificate_renewal" ""
+  if [[ "$(grep -c '^certbot' "$STATE/calls")" == 1 ]]; then pass; else fail "tested more than once"; fi
+
+  # Cannot be renewed: the update still succeeds, and says so.
+  new_update_case repair-fails; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+  record standalone; DUE=1 FAILS=1 ENDS_SOON=1 run_setup "$CERT $repair" ""
+  expect_rc 0
+  expect_output "could not be renewed"
+  expect_container "$V312" running
+}
+
+test_update_says_when_nobody_renews_the_certificate() {
+  local repair='get_payram_directories; load_configuration;
+    grep() { local a=(); for x; do a+=("${x/\/etc\/letsencrypt\/renewal/$RECORDS}"); done; command grep "${a[@]}"; };
+    openssl() { :; }; repair_certificate_renewal'
+  new_update_case repair-other-hooks; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com; set_config SSL_MODE letsencrypt
+  mkdir "$CASE_DIR/records"; printf 'authenticator = standalone\npost_hook = systemctl reload postfix\n' > "$CASE_DIR/records/pay.example.com.conf"
+  RECORDS="$CASE_DIR/records" run_setup "$CERT $repair" ""
+  expect_rc 0
+  expect_output "not one this installer can renew"
+  expect_not_called '^certbot'
+
+  new_update_case repair-no-cron; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+  mkdir "$CASE_DIR/records"; printf 'authenticator = standalone\n' > "$CASE_DIR/records/pay.example.com.conf"
+  NO_CRON=1 RECORDS="$CASE_DIR/records" run_setup "$CERT $repair" ""
+  expect_rc 0
+  expect_output "NOT renewed by itself"
+  expect_no_output "renews by itself"
+}
+
+# A renewal and an update at the same time: the update waits for the renewal, and
+# a renewal that comes during the update does not touch PayRam.
+test_update_and_renewal_never_overlap() {
+  new_update_case update-waits; certificate_tools
+  run_setup "$CERT"' install_certificate_script; "$CERTIFICATE_SCRIPT" stop; waited=0
+    sleep() { waited=$((waited + 1)); if [[ "$waited" == 3 ]]; then "$CERTIFICATE_SCRIPT" start; fi; }
+    stop_payram 120; "$CERTIFICATE_SCRIPT" start; echo "waited $waited"' ""
+  expect_rc 0
+  expect_output "waited 3"
+  if [[ -f "$STATE/container/running" ]]; then fail "PayRam runs while the update has it stopped"; else pass; fi
+
+  # The renewal asked just before the update stopped PayRam.
+  new_update_case renewal-loses-the-race; certificate_tools
+  run_setup "$CERT"' install_certificate_script; docker() { command docker "$@"; if [[ "$1" == stop ]]; then : > "$CERTIFICATE_STOPPED"; fi; }; stop_payram 120; "$CERTIFICATE_SCRIPT" start' ""
+  expect_rc 0
+  if [[ -f "$STATE/container/running" ]]; then fail "the renewal started PayRam during the update"; else pass; fi
+
+  new_update_case renewal-during-check; certificate_tools
+  mkdir -p "$STATE/previous"; date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/previous/finished"
+  run_setup "$CERT"' install_certificate_script; "$CERTIFICATE_SCRIPT" stop' ""
+  expect_rc 1
+  expect_not_called '^docker stop'
+
+  # Left behind by a power loss long ago: renewals go on. (Needs GNU date.)
+  if date -u -d 2026-01-01T00:00:00Z +%s >/dev/null 2>&1; then
+    new_update_case renewal-old-leftover; certificate_tools
+    mkdir -p "$STATE/previous"; echo 2026-01-01T00:00:00.123456789Z > "$STATE/previous/finished"
+    run_setup "$CERT"' install_certificate_script; "$CERTIFICATE_SCRIPT" stop' ""
+    expect_rc 0
+    expect_called '^docker stop'
+  fi
+
+  # A renewal that began while PayRam was stopped has port 80 for a moment.
+  new_update_case update-waits-for-port-80; certificate_tools
+  run_setup "$CERT"' RETAINED_PORTS="80:80"; n=0; is_port_free() { n=$((n + 1)); (( n > 3 )); }; wait_for_port_80; echo "asked $n times"' ""
+  expect_output "asked 4 times"
 }
 
 # Which droplets --update converts. The conversion itself: tests/droplet.
@@ -2356,7 +2537,7 @@ test_update_asks_payrams_own_database_client() {
 
 # What psql verified with tls/db-ca.crt, a version before 3.15 would refuse.
 test_older_version_refuses_the_ca_file() {
-  local check='IMAGE_TAG=3.14.0; DB_HOST=db.example.com; get_payram_directories; check_database_with_new_image && rc=0 || rc=$?; echo "RC=$rc"' mode
+  local check='IMAGE_TAG=3.14.0; DB_HOST=db.example.com; DB_PORT=5432; DB_NAME=n; DB_USER=u; DB_PASSWORD=p; get_payram_directories; check_database_with_new_image && rc=0 || rc=$?; echo "RC=$rc"' mode
   for mode in verify-full verify-ca require; do
     new_case "tls-older-image-$mode"
     add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
@@ -2364,6 +2545,12 @@ test_older_version_refuses_the_ca_file() {
     run_setup "POSTGRES_SSLMODE=$mode; $check" ""
     if [[ "$mode" == require ]]; then expect_output "RC=0"; else expect_output "RC=1"; expect_output "needs PayRam 3.15.0 or later"; fi
   done
+  # A publicly trusted certificate: the file is there for 3.15 and not needed now.
+  new_case tls-older-image-public-ca
+  add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
+  data_folder_ca; fake_psql verify-full
+  run_setup "POSTGRES_SSLMODE=verify-full; $check" ""
+  expect_output "RC=0"
 }
 
 # PayRam's own user must be able to read the CA file; root always can, so no
@@ -2402,12 +2589,23 @@ test_new_install_steps_down_to_what_payram_accepts() {
 test_containers_own_ca_setting_is_kept() {
   external_case tls-own-pgsslrootcert verify-full
   printf 'PGSSLROOTCERT=/root/payram/rds.pem\n' >> "$STATE/container/env"
+  touch "$HOME_DIR/.payram-core/rds.pem"
   add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
   PGSSLROOTCERT=/etc/ssl/host.pem run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
   expect_rc 0
   expect_container_env PGSSLROOTCERT /root/payram/rds.pem
   expect_config PGSSLROOTCERT /root/payram/rds.pem
   if grep -q 'PGSSLROOTCERT=/root/payram/rds.pem' "$STATE/database-check-env"; then pass; else fail "the check ran with: $(cat "$STATE/database-check-env")"; fi
+}
+
+# Its CA file in a folder the new container does not get: stop before it is lost.
+test_containers_ca_file_in_another_folder_is_refused() {
+  external_case tls-own-ca-mount verify-full
+  printf 'PGSSLROOTCERT=/certs/rds.pem\n' >> "$STATE/container/env"
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "which the new one would not have. Nothing was changed"
+  expect_not_called "^docker (stop|rm|run|restart)"
 }
 
 # A container without POSTGRES_SSLMODE runs on prefer: asking for require is a

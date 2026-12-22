@@ -69,12 +69,15 @@ case "${1:-}" in
     [[ -d "$st/previous" && ! -d "$ct" && "$2" == "payram-previous" ]] && { mv "$st/previous" "$ct"; exit 0; }
     echo "Error response from daemon: cannot rename $2 to $3" >&2; exit 1 ;;
   inspect)
+    if [[ "$(last_arg "$@")" == payram-next ]]; then echo "Error: No such object: payram-next" >&2; exit 1; fi
     [[ -d "$ct" ]] || { echo "Error: No such object: payram" >&2; exit 1; }
     fmt="$(format_arg "$@")"
     case "$fmt" in
       *Config.Image*) cat "$ct/image"; echo ;;
       *PortBindings*) cat "$ct/ports" 2>/dev/null ;;
       *Config.Env*) cat "$ct/env" 2>/dev/null ;;
+      *State.FinishedAt*) cat "$ct/finished" 2>/dev/null ;;
+      *State.Running*) if [[ -f "$ct/running" ]]; then echo true; else echo false; fi ;;
       "") echo "[{}]" ;;
     esac
     exit 0 ;;
