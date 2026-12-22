@@ -149,6 +149,14 @@ case "${1:-}" in
     fi
     rm -rf "$ct"; exit 0 ;;
   run)
+    # `payram check-database` in a throwaway container of the new image: it takes the
+    # modes in FAKE_DATABASE_ACCEPTS (all, when unset).
+    if [[ "$(last_arg "$@")" == check-database ]]; then
+      env | grep -E '^(POSTGRES_SSLMODE|PGSSLROOTCERT)=.' | sort | tr '\n' ' ' > "$st/database-check-env"
+      [[ -z "${FAKE_DATABASE_ACCEPTS+x}" || " $FAKE_DATABASE_ACCEPTS " == *" ${POSTGRES_SSLMODE:-prefer} "* ]] && exit 0
+      echo "check-database: failed to connect: x509: certificate relies on legacy Common Name field, use SANs instead" >&2
+      exit 1
+    fi
     if [[ -d "$ct" ]]; then
       echo "docker: Error response from daemon: Conflict. The container name \"/payram\" is already in use." >&2
       exit 125
