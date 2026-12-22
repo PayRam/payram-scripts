@@ -209,8 +209,11 @@ The script automatically installs:
 ### SSL Certificate Options
 1. **Let's Encrypt** (Recommended)
    - Free SSL certificates
-   - Automatic renewal
+   - Automatic renewal: checked every day; PayRam pauses for a moment when it is due
    - Domain validation
+
+   Installed before 3.15? Run the installer with `--update` once: until then the
+   renewal cannot work and HTTPS ends after 90 days.
 
 2. **Custom Certificates**
    - Bring your own SSL certs

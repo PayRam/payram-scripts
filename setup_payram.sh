@@ -1569,8 +1569,8 @@ configure_ssl_letsencrypt() {
     print_color "gray" "  Expires: 90 days (auto-renewal recommended)"
     echo
     
-    # Setup auto-renewal
-    setup_certbot_renewal "$DOMAIN_NAME"
+    # Setup auto-renewal (warns when it cannot; HTTPS works all the same)
+    setup_certbot_renewal "$DOMAIN_NAME" || true
     
   else
     print_color "red" "❌ Failed to generate SSL certificate"
@@ -1777,51 +1777,217 @@ generate_letsencrypt_cert() {
   fi
 }
 
-# Setup automatic renewal
+# --- AUTOMATIC RENEWAL OF THE CERTIFICATE ---
+CERTIFICATE_SCRIPT="/usr/local/sbin/payram-certificate"
+CERTIFICATE_JOB="/etc/cron.d/payram-certbot-renewal"
+CERTIFICATE_JOB_ALPINE="/etc/periodic/daily/payram-certificate"
+CERTIFICATE_STOPPED="/var/lib/payram-certificate.stopped"   # PayRam is off for a renewal
+
+# Fails when nothing will run the job; the script itself can be used by hand then.
 setup_certbot_renewal() {
   local domain="$1"
-
-  log "INFO" "Setting up automatic certificate renewal..."
-
-  # shuf is GNU coreutils (Linux only); fall back to bash built-in $RANDOM on macOS
-  local rand_min rand_hour
-  if command -v shuf >/dev/null 2>&1; then
-    rand_min=$(shuf -i 0-59 -n 1)
-    rand_hour=$(shuf -i 0-23 -n 1)
+  install_certificate_script || return 1
+  if [[ -d /etc/periodic/daily ]]; then
+    # Alpine's cron does not read /etc/cron.d.
+    rm -f "$CERTIFICATE_JOB"
+    printf '#!/bin/sh\nexec %s renew %s\n' "$CERTIFICATE_SCRIPT" "$domain" > "$CERTIFICATE_JOB_ALPINE" || return 1
+    chmod 755 "$CERTIFICATE_JOB_ALPINE"
   else
-    rand_min=$(( RANDOM % 60 ))
-    rand_hour=$(( RANDOM % 24 ))
-  fi
-
-  if [[ "$OS_FAMILY" == "macos" ]]; then
-    # macOS: resolve absolute paths for certbot and docker — cron runs with minimal PATH
-    local certbot_bin docker_bin
-    certbot_bin=$(su - "$ORIGINAL_USER" -c "command -v certbot 2>/dev/null || echo /opt/homebrew/bin/certbot")
-    docker_bin=$(su - "$ORIGINAL_USER" -c "command -v docker 2>/dev/null || echo /usr/local/bin/docker")
-    local cron_line="$rand_min $rand_hour * * * $certbot_bin renew --quiet --deploy-hook \"$docker_bin restart payram 2>/dev/null || true\""
-    ( su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null" || true; echo "$cron_line" ) \
-      | su - "$ORIGINAL_USER" -c "crontab -"
-    log "SUCCESS" "Auto-renewal added to user crontab"
-  else
-    # Linux: write to /etc/cron.d/
-    cat > /etc/cron.d/payram-certbot-renewal << EOF
-# PayRam Let's Encrypt Certificate Renewal
-# Runs once daily at a random time to avoid load spikes
-$rand_min $rand_hour * * * root certbot renew --quiet --deploy-hook "docker restart payram 2>/dev/null || true"
+    mkdir -p "$(dirname "$CERTIFICATE_JOB")"
+    cat > "$CERTIFICATE_JOB" << EOF || return 1
+# PayRam's HTTPS certificate: once a day, renewed only when it is due. At boot,
+# PayRam is started if the power was lost during a renewal.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+@reboot root $CERTIFICATE_SCRIPT start
+$(( RANDOM % 60 )) $(( RANDOM % 24 )) * * * root $CERTIFICATE_SCRIPT renew $domain
 EOF
-    chmod 644 /etc/cron.d/payram-certbot-renewal
+    chmod 644 "$CERTIFICATE_JOB"
+  fi
+  if ! ensure_cron; then
+    log "WARN" "cron does not run on this server, so the certificate for $domain is NOT renewed by itself. Start cron, or run this every month: sudo $CERTIFICATE_SCRIPT renew $domain"
+    return 1
+  fi
+}
+
+# Cloud images of some systems come without cron: the job would never run.
+ensure_cron() {
+  local package=cronie service=crond
+  if cron_runs; then return 0; fi
+  detect_system_info
+  case "$PACKAGE_MANAGER" in
+    apt) package=cron; service=cron ;;
+    pacman) service=cronie ;;
+  esac
+  if ! command -v cron >/dev/null 2>&1 && ! command -v crond >/dev/null 2>&1; then
+    pkg_install "$package" || return 1
+  fi
+  service_enable "$service" || true
+  service_start "$service" || true
+  sleep 2
+  cron_runs
+}
+
+cron_runs() {
+  if command -v pgrep >/dev/null 2>&1; then pgrep -x 'crond?' >/dev/null 2>&1; return; fi
+  command -v cron >/dev/null 2>&1 || command -v crond >/dev/null 2>&1
+}
+
+# A renewal has PayRam stopped just now and starts it again in a moment.
+wait_for_certificate_renewal() {
+  local tries=36
+  [[ -e "$CERTIFICATE_STOPPED" ]] || return 0
+  log "INFO" "Waiting for the renewal of the certificate to finish..."
+  while [[ -e "$CERTIFICATE_STOPPED" ]] && (( tries > 0 )); do sleep 5; tries=$((tries - 1)); done
+  # Stopped or restarted while it still starts, PayRam does not end its database cleanly.
+  wait_until_payram_answers 2 || true
+}
+
+# A renewal that began while PayRam was stopped holds port 80 for a few seconds.
+wait_for_port_80() {
+  local tries=24
+  [[ " ${RETAINED_PORTS:-} " == *" 80:80 "* ]] || return 0
+  while (( tries > 0 )) && ! is_port_free 80; do sleep 5; tries=$((tries - 1)); done
+  return 0
+}
+
+# Every stop for an update or a new configuration goes through here. A renewal
+# that has PayRam stopped just now would start it again in the middle of it,
+# onto files that are being copied.
+stop_payram() {
+  wait_for_certificate_renewal
+  docker stop -t "$1" payram >/dev/null || return 1
+  rm -f "$CERTIFICATE_STOPPED"
+}
+
+# The commands certbot runs around a renewal, and the daily job. Let's Encrypt
+# checks the domain on port 80, which PayRam holds: without them every renewal
+# fails and HTTPS ends after 90 days. PayRam is started again only when this
+# stopped it, so a renewal never starts it in the middle of an update.
+install_certificate_script() {
+  mkdir -p "$(dirname "$CERTIFICATE_SCRIPT")"
+  certificate_script > "$CERTIFICATE_SCRIPT.partial" && chmod 755 "$CERTIFICATE_SCRIPT.partial" \
+    && mv -f "$CERTIFICATE_SCRIPT.partial" "$CERTIFICATE_SCRIPT"
+}
+certificate_script() {
+  cat << 'EOF'
+#!/bin/sh
+# Written by setup_payram.sh. Renews PayRam's Let's Encrypt certificate:
+#   payram-certificate renew DOMAIN [certbot options]
+# certbot runs "stop" and "start" around it, only when a renewal is due.
+stopped=/var/lib/payram-certificate.stopped
+# The updater and the installer keep these next to PayRam while they replace it
+# (the second one can be left behind by a power loss: only a fresh one counts).
+being_updated() {
+  docker inspect --type container payram-next >/dev/null 2>&1 && return 0
+  since="$(docker inspect --type container --format '{{.State.FinishedAt}}' payram-previous 2>/dev/null)" || return 1
+  since="$(date -u -d "$since" +%s 2>/dev/null)" || return 0
+  [ $(( $(date -u +%s) - since )) -lt 3600 ]
+}
+case "$1" in
+  stop)
+    if being_updated; then
+      echo "PayRam is being updated; the certificate is renewed tomorrow" >&2
+      exit 1
+    fi
+    if [ "$(docker inspect --type container --format '{{.State.Running}}' payram 2>/dev/null)" = true ]; then
+      : > "$stopped"
+      docker stop -t 60 payram >/dev/null
+    fi ;;
+  start)
+    # Docker may still be starting itself (at boot), port 80 still closing.
+    for wait in 5 5 10 10 30 0; do
+      [ -e "$stopped" ] || exit 0
+      if docker start payram >/dev/null; then rm -f "$stopped"; exit 0; fi
+      sleep "$wait"
+    done
+    exit 1 ;;
+  renew)
+    domain="$2"; shift 2
+    trap : HUP INT TERM   # a lost connection ends certbot, not this: PayRam must run again
+    # The job runs at a random time already; certbot's own wait of up to eight
+    # minutes only keeps every other certbot out.
+    certbot renew --cert-name "$domain" --quiet --no-random-sleep-on-renew --pre-hook "$0 stop" --post-hook "$0 start" "$@"
+    result=$?
+    # Off since an earlier renewal was cut off (and not for one that runs now).
+    pgrep -f 'bin/certbot' >/dev/null 2>&1 || "$0" start
+    # Other certificates on this server, which the job always renewed too.
+    [ $# -gt 0 ] || certbot renew --quiet --no-random-sleep-on-renew || true
+    exit "$result" ;;
+  *) echo "Usage: payram-certificate renew DOMAIN" >&2; exit 64 ;;
+esac
+EOF
+}
+
+# Ask Let's Encrypt's test service for a renewal, with PayRam running as it will
+# be on the day. (Before, this ran while PayRam was stopped and always passed.)
+check_certificate_renewal() {
+  local domain="$1"
+  log "INFO" "Testing the automatic renewal of the certificate. PayRam pauses for a moment..."
+  if "$CERTIFICATE_SCRIPT" renew "$domain" --dry-run; then
+    if cron_runs; then
+      print_color "green" "✅ The certificate for $domain renews by itself"
+    else
+      print_color "yellow" "The certificate for $domain can be renewed, but not by itself (see the warning above)"
+    fi
+  else
+    log "WARN" "The certificate for $domain could not be renewed in a test. Check that $domain points to this server and that port 80 is open, then run: sudo $CERTIFICATE_SCRIPT renew $domain --dry-run"
+  fi
+  return 0
+}
+
+# --update: an install from before 3.15 has a daily job that can never renew.
+# Replace it, and renew at once when the certificate is about to end or has.
+# Never fails the update.
+repair_certificate_renewal() {
+  local domain record file before scheduled=true repaired=false
+  domain="$(get_current_ssl_domain)"
+  record="/etc/letsencrypt/renewal/$domain.conf"
+  file="/etc/letsencrypt/live/$domain/fullchain.pem"
+  if [[ -z "$domain" || "${SSL_MODE:-}" == custom || "$OS_FAMILY" == macos ]]; then return 0; fi
+
+  # certbot's own record says how the certificate was made. A merchant's own
+  # certificate has none; one made another way, or with hooks of their own, is
+  # theirs to renew.
+  if ! grep -qsE '^authenticator *= *standalone' "$record" || ! command -v certbot >/dev/null 2>&1 \
+     || grep -E '^(pre|post)_hook' "$record" | grep -qv "$CERTIFICATE_SCRIPT"; then
+    if [[ "${SSL_MODE:-}" == letsencrypt ]]; then
+      log "WARN" "The certificate for $domain is not one this installer can renew. Make sure that something else renews it (see: certbot certificates)"
+    fi
+    return 0
+  fi
+  # Installs from before March 2026 did not save this.
+  if [[ -z "${SSL_MODE:-}" ]]; then
+    SSL_MODE=letsencrypt
+    save_configuration || true
   fi
 
-  # Test renewal (dry run)
-  if certbot renew --dry-run --quiet; then
-    print_color "green" "✅ Auto-renewal configured and tested successfully"
-    print_color "gray" "  • Renewal runs once daily automatically"
-    print_color "gray" "  • PayRam will restart after certificate updates"
-    print_color "gray" "  • Check renewal status: certbot certificates"
-  else
-    print_color "yellow" "⚠️  Auto-renewal configured but test failed"
-    print_color "gray" "  • Manual renewal: certbot renew"
+  if [[ "$(cat "$CERTIFICATE_SCRIPT" 2>/dev/null)" != "$(certificate_script)" ]] \
+     || ! grep -qs "renew $domain\$" "$CERTIFICATE_JOB" "$CERTIFICATE_JOB_ALPINE"; then
+    repaired=true
   fi
+  setup_certbot_renewal "$domain" || scheduled=false
+
+  # Never pause a PayRam that is still starting: it may be migrating its database.
+  if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+    log "WARN" "PayRam does not answer yet, so the renewal of the certificate for $domain was not tested"
+    return 0
+  fi
+  if openssl x509 -in "$file" -noout -checkend $((30*24*3600)) >/dev/null 2>&1; then
+    if [[ "$repaired" == true && "$scheduled" == true ]]; then check_certificate_renewal "$domain"; fi
+    return 0
+  fi
+  if pgrep -f 'bin/certbot' >/dev/null 2>&1; then
+    log "INFO" "The certificate for $domain is being renewed by its daily job right now"
+    return 0
+  fi
+  log "INFO" "The certificate for $domain has ended or ends within 30 days. Renewing it now; PayRam pauses for a moment..."
+  before="$(openssl x509 -in "$file" -noout -enddate 2>/dev/null || true)"
+  if ! "$CERTIFICATE_SCRIPT" renew "$domain"; then
+    log "WARN" "The certificate for $domain could not be renewed (${before/notAfter=/it ends }). Check that $domain points to this server and that port 80 is open, then run: sudo $CERTIFICATE_SCRIPT renew $domain"
+  elif [[ "$(openssl x509 -in "$file" -noout -enddate 2>/dev/null || true)" != "$before" ]]; then
+    log "SUCCESS" "The certificate for $domain is renewed$([[ "$scheduled" == false ]] || echo ", and renews by itself from now on")"
+  fi
+  return 0
 }
 
 # Validate SSL certificate
@@ -1883,7 +2049,7 @@ validate_ssl_certificate() {
 # Remove Let's Encrypt certificate and renewal cron for a given domain
 cleanup_letsencrypt_cert() {
   local domain="$1"
-  log "INFO" "Removing Let's Encrypt artifacts for: $domain"
+  log "INFO" "Removing the Let's Encrypt certificate for: $domain"
 
   if command -v certbot >/dev/null 2>&1; then
     if certbot delete --cert-name "$domain" --non-interactive --quiet 2>/dev/null; then
@@ -1894,20 +2060,12 @@ cleanup_letsencrypt_cert() {
   else
     print_color "yellow" "   ⚠️  certbot not found — certificate files not deleted"
   fi
+}
 
-  # Remove renewal cron — match on 'certbot.*restart payram' to avoid removing
-  # unrelated certbot renew entries the user may have for other domains
-  if [[ "$OS_FAMILY" == "macos" ]]; then
-    if su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null" | grep -qE 'certbot.*restart payram'; then
-      su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null | grep -vE 'certbot.*restart payram' | crontab -"
-      print_color "green" "   ✅ Auto-renewal cron removed"
-    fi
-  else
-    if [[ -f /etc/cron.d/payram-certbot-renewal ]]; then
-      rm -f /etc/cron.d/payram-certbot-renewal
-      print_color "green" "   ✅ Auto-renewal cron removed"
-    fi
-  fi
+# The script stays: certbot's record of a kept certificate names it.
+remove_certificate_job() {
+  rm -f "$CERTIFICATE_JOB" "$CERTIFICATE_JOB_ALPINE"
+  print_color "green" "   ✅ PayRam's daily renewal job removed"
 }
 
 test_postgres_connection() {
@@ -3079,6 +3237,7 @@ run_payram_container() {
       if [[ -n "${!name:-}" ]]; then export "$name"; fi
     done
     if install_key_env_needed; then export AES_KEY; fi
+    wait_for_port_80
     # The bundled database's login password is made inside the container (the
     # keys folder's db.password) and core reads that first. POSTGRES_PASSWORD is
     # still passed: core falls back to it when the keys folder cannot be made
@@ -3518,6 +3677,7 @@ undo_unfinished_update() {
     cp -p "$UPDATE_BACKUP_DIR/config.env" "$PAYRAM_INFO_DIR/config.env"
   fi
 
+  wait_for_port_80
   docker start payram >/dev/null
   if wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
     log "SUCCESS" "PayRam is running again on the version it had before, with its data. It was not updated."
@@ -3876,6 +4036,7 @@ update_payram_container() {
       log "INFO" "Same version selected — restarting container without re-pulling..."
       restart_payram_container || return 1
       log "SUCCESS" "PayRam restarted on $IMAGE_TAG"
+      repair_certificate_renewal
       install_updater_or_warn
       return 0
     fi
@@ -3977,7 +4138,7 @@ deploy_payram_container_update() {
   if [[ "$has_way_back" == true ]]; then
     log "INFO" "Stopping PayRam to copy its data. PayRam is offline until the new version runs; please leave this open..."
     UNFINISHED_UPDATE=stopped
-    docker stop -t 120 payram >/dev/null
+    stop_payram 120
     if ! copy_data_folder; then
       log "ERROR" "PayRam's data could not be copied"
       return 1
@@ -3990,7 +4151,7 @@ deploy_payram_container_update() {
     docker rename payram "$PREVIOUS_CONTAINER"
   elif payram_container_exists; then
     log "INFO" "Stopping existing PayRam container..."
-    docker stop payram >/dev/null 2>&1 || true
+    stop_payram 60 2>/dev/null || true
     log "INFO" "Removing the old PayRam container..."
     if ! docker rm -v payram >/dev/null 2>&1; then
       if [[ "$prepared" == true ]]; then
@@ -4046,6 +4207,8 @@ deploy_payram_container_update() {
       remove_payram_images "$image"
     fi
 
+    repair_certificate_renewal
+
     # Install/update the updater service for existing deployments
     install_updater_or_warn
 
@@ -4083,7 +4246,7 @@ reconfigure_container() {
   fi
 
   print_color "yellow" "⏹️  Stopping PayRam container..."
-  docker stop payram 2>/dev/null || true
+  stop_payram 60 2>/dev/null || true
   print_color "green" "   ✅ Stopped"
 
   print_color "yellow" "🗑️  Removing container (volumes and data preserved)..."
@@ -4135,9 +4298,21 @@ configure_ssl_update_letsencrypt() {
 
   local new_cert_path="/etc/letsencrypt/live/$new_domain"
 
+  # Your own certificate is where Let's Encrypt's goes. PayRam cannot start
+  # without the one it uses, so that is not moved while PayRam uses it.
+  local own_certificate=""
+  if [[ -d "$new_cert_path" && ! -f "/etc/letsencrypt/renewal/$new_domain.conf" ]]; then
+    if [[ "${SSL_CERT_PATH%/}" == "$new_cert_path" ]]; then
+      print_color "yellow" "PayRam uses your own certificate for $new_domain. Choose 'Remove SSL' first, then Let's Encrypt."
+      return 1
+    fi
+    own_certificate="$new_cert_path.own-$(date +%Y%m%d-%H%M%S)"
+    print_color "gray" "   Your own certificate for $new_domain will be kept in $own_certificate"
+  fi
+
   # Check if a valid cert already exists for this domain — avoid rate limit hits
   local need_certbot=true
-  if [[ -f "$new_cert_path/fullchain.pem" ]] && \
+  if [[ -z "$own_certificate" && -f "$new_cert_path/fullchain.pem" ]] && \
      openssl x509 -in "$new_cert_path/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
     print_color "green" "ℹ️  Valid certificate already exists for $new_domain"
     read -e -p "   Force-renew anyway? (y/N): " force_renew
@@ -4162,11 +4337,7 @@ configure_ssl_update_letsencrypt() {
 
   echo
 
-  # If domain changed from a previous LE setup, remove old cert + cron first
-  if [[ "${SSL_MODE:-}" == "letsencrypt" && -n "$current_domain" && "$new_domain" != "$current_domain" ]]; then
-    print_color "yellow" "🗑️  Removing old certificate for $current_domain..."
-    cleanup_letsencrypt_cert "$current_domain"
-  fi
+  local record="/etc/letsencrypt/renewal/$new_domain.conf"
 
   if [[ "$need_certbot" == true ]]; then
     if ! command -v certbot >/dev/null 2>&1; then
@@ -4177,44 +4348,50 @@ configure_ssl_update_letsencrypt() {
       fi
       print_color "green" "   ✅ Certbot installed"
     fi
+    install_certificate_script || return 1
 
-    # Stop container to free port 80 before certbot standalone
-    print_color "yellow" "⏹️  Stopping PayRam (freeing port 80)..."
-    docker stop payram 2>/dev/null || true
-    print_color "green" "   ✅ Stopped"
-
-    print_color "yellow" "🔐 Generating certificate for $new_domain..."
+    # certbot stops PayRam to free port 80 and starts it again. When this is
+    # interrupted, or the SSH session is lost, the trap does.
+    trap '"$CERTIFICATE_SCRIPT" start' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap exit_on_lost_session HUP
+    if [[ -n "$own_certificate" ]]; then mv "$new_cert_path" "$own_certificate" || return 1; fi
+    print_color "yellow" "🔐 Generating certificate for $new_domain (PayRam pauses meanwhile)..."
     local force_flag=""
     [[ -f "$new_cert_path/fullchain.pem" ]] && force_flag="--force-renewal"
     # shellcheck disable=SC2086
     if ! certbot certonly --standalone --non-interactive --agree-tos \
-        --email "$le_email" --domains "$new_domain" $force_flag; then
+        --email "$le_email" --domains "$new_domain" $force_flag \
+        --pre-hook "$CERTIFICATE_SCRIPT stop" --post-hook "$CERTIFICATE_SCRIPT start"; then
       print_color "red" "   ❌ Certificate generation failed"
       print_color "yellow" "   Common causes: domain not pointing to this server, port 80 blocked"
-      print_color "yellow" "   Restarting PayRam on old configuration..."
-      docker start payram 2>/dev/null || true
-      return 1
+      print_color "yellow" "   PayRam keeps running with the configuration it had"
+      if [[ -n "$own_certificate" && ! -e "$new_cert_path" ]]; then mv "$own_certificate" "$new_cert_path"; fi
+      return 1   # the trap makes sure of it
     fi
+    trap - EXIT INT TERM HUP
     print_color "green" "   ✅ Certificate generated"
 
     if ! validate_ssl_certificate "$new_cert_path"; then
       print_color "red" "❌ Certificate validation failed"
-      docker start payram 2>/dev/null || true
       return 1
     fi
     print_color "green" "   ✅ Certificate validated"
-
-    setup_certbot_renewal "$new_domain"
-  else
-    # Cert already valid — just stop before container recreation
-    print_color "yellow" "⏹️  Stopping PayRam..."
-    docker stop payram 2>/dev/null || true
-    print_color "green" "   ✅ Stopped"
   fi
 
+  local old_mode="${SSL_MODE:-}"
   update_ssl_in_config "$new_cert_path" "letsencrypt"
   if reconfigure_container; then
-    perform_health_check
+    perform_health_check || true
+    if [[ "$old_mode" == "letsencrypt" && -n "$current_domain" && "$new_domain" != "$current_domain" ]] \
+       && wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+      print_color "yellow" "🗑️  Removing old certificate for $current_domain..."
+      cleanup_letsencrypt_cert "$current_domain"
+    fi
+    if [[ -f "$record" ]]; then
+      if setup_certbot_renewal "$new_domain"; then check_certificate_renewal "$new_domain"; fi
+    fi
     echo
     print_color "green" "✅ SSL updated successfully!"
     print_color "gray" "   Mode:   Let's Encrypt"
@@ -4272,23 +4449,6 @@ configure_ssl_update_custom() {
   fi
   print_color "green" "   ✅ Certificate validated"
 
-  # Clean up LE artifacts when switching away from Let's Encrypt
-  if [[ "${SSL_MODE:-}" == "letsencrypt" ]]; then
-    if [[ -n "$current_domain" && "$new_domain" != "$current_domain" ]]; then
-      print_color "yellow" "🗑️  Removing old Let's Encrypt certificate for $current_domain..."
-      cleanup_letsencrypt_cert "$current_domain"
-    else
-      # Same domain but switching from LE to custom — remove cron only (user manages renewal now)
-      print_color "yellow" "🗑️  Removing Let's Encrypt auto-renewal (you manage this cert manually)..."
-      if [[ "$OS_FAMILY" == "macos" ]]; then
-        su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null | grep -vE 'certbot.*restart payram' | crontab -" || true
-      else
-        rm -f /etc/cron.d/payram-certbot-renewal 2>/dev/null || true
-      fi
-      print_color "green" "   ✅ Auto-renewal cron removed"
-    fi
-  fi
-
   # Same path + custom mode = cert rotated in-place, only restart needed (env unchanged)
   if [[ "$same_path" == true ]]; then
     print_color "yellow" "🔄 Certificate path unchanged — restarting container to apply new cert..."
@@ -4305,9 +4465,27 @@ configure_ssl_update_custom() {
   read -e -p "Proceed? (y/N): " confirm
   [[ ! "$confirm" =~ ^[Yy]$ ]] && return 0
 
+  local old_mode="${SSL_MODE:-}"
   update_ssl_in_config "$new_cert_path" "custom"
   if reconfigure_container; then
-    perform_health_check
+    perform_health_check || true
+    if [[ "$old_mode" == "letsencrypt" ]]; then
+      remove_certificate_job
+      if [[ -n "$current_domain" && "$new_domain" != "$current_domain" ]]; then
+        # Let's Encrypt's certificate goes only when PayRam runs with the new one.
+        if wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then cleanup_letsencrypt_cert "$current_domain"; fi
+      elif [[ -f "/etc/letsencrypt/renewal/$new_domain.conf" ]] \
+           && [[ "$(openssl x509 -in "$new_cert_path/fullchain.pem" -noout -fingerprint)" != "$(openssl x509 -in "$new_cert_path/cert.pem" -noout -fingerprint 2>/dev/null)" ]]; then
+        # Yours is in the same place: certbot must forget its own, or its timer puts
+        # that back over yours. Deleting takes the files there with it, so yours wait
+        # next to it (-L: they may have been copied over certbot's links).
+        if mkdir -p "$new_cert_path.yours" && cp -pL "$new_cert_path/fullchain.pem" "$new_cert_path/privkey.pem" "$new_cert_path.yours/"; then
+          cleanup_letsencrypt_cert "$new_domain"
+          rm -rf "${new_cert_path:?}"
+          mv "$new_cert_path.yours" "$new_cert_path"
+        fi
+      fi
+    fi
     echo
     print_color "green" "✅ SSL updated successfully!"
     print_color "gray" "   Mode:   Custom Certificate"
@@ -4334,24 +4512,14 @@ configure_ssl_update_remove() {
   read -e -p "Proceed? (y/N): " confirm
   [[ ! "$confirm" =~ ^[Yy]$ ]] && return 0
 
-  if [[ "${SSL_MODE:-}" == "letsencrypt" && -n "$current_domain" ]]; then
-    if [[ "$delete_cert" =~ ^[Yy]$ ]]; then
-      print_color "yellow" "🗑️  Removing Let's Encrypt certificate for $current_domain..."
-      cleanup_letsencrypt_cert "$current_domain"
-    else
-      # Still remove the cron so docker restart side-effect is gone
-      if [[ "$OS_FAMILY" == "macos" ]]; then
-        su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null | grep -vE 'certbot.*restart payram' | crontab -" || true
-      else
-        rm -f /etc/cron.d/payram-certbot-renewal 2>/dev/null || true
-      fi
-      print_color "green" "   ✅ Auto-renewal cron removed (certificate files kept)"
-    fi
-  fi
-
+  local old_mode="${SSL_MODE:-}"
   update_ssl_in_config "" ""
   if reconfigure_container; then
-    perform_health_check
+    perform_health_check || true
+    if [[ "$old_mode" == "letsencrypt" ]]; then
+      remove_certificate_job
+      if [[ "$delete_cert" =~ ^[Yy]$ ]]; then cleanup_letsencrypt_cert "$current_domain"; fi
+    fi
     echo
     print_color "green" "✅ SSL removed — PayRam running on HTTP"
     print_color "gray" "   Access: http://<your-server>"
@@ -4629,6 +4797,8 @@ reset_payram_environment() {
       fi
     done
   fi
+
+  rm -f "$CERTIFICATE_JOB_ALPINE" "$CERTIFICATE_SCRIPT" "$CERTIFICATE_STOPPED"
 
   if [[ "$removed_cron" == false ]]; then
     print_color "yellow" "  ⚠️  No PayRam cron jobs found"
@@ -5313,6 +5483,7 @@ show_network_selection() {
 # Restart PayRam container
 restart_payram_container() {
   log "INFO" "Starting PayRam container restart..."
+  wait_for_certificate_renewal
   
   # Check if PayRam container exists
   if ! docker ps -a --filter "name=^payram$" --format "{{.Names}}" | grep -q "^payram$"; then
@@ -5810,6 +5981,8 @@ main() {
     
     log "SUCCESS" "PayRam installation completed successfully! 🎉"
     
+    if [[ "${SSL_MODE:-}" == "letsencrypt" ]]; then check_certificate_renewal "$DOMAIN_NAME"; fi
+
     # Display access URLs with both local and public options
     display_access_urls
 
