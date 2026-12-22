@@ -1875,6 +1875,27 @@ certificate_script() {
 #   payram-certificate renew DOMAIN [certbot options]
 # certbot runs "stop" and "start" around it, only when a renewal is due.
 stopped=/var/lib/payram-certificate.stopped
+# payram-updater holds this lock while it changes PayRam. A renewal waits for it,
+# then holds it itself until PayRam runs again, so an update that starts meanwhile
+# is refused with nothing changed. It waits rather than gives up: certbot would go
+# on without PayRam stopped, and could take port 80 from the new version.
+updater_lock() {
+  dir="$(sed -n 's/^STATE_DIR=//p' /etc/payram/updater.env 2>/dev/null | tail -n 1 | tr -d "\"'")"
+  dir="${dir:-/var/lib/payram-updater}"
+  if [ ! -d "$dir" ] || ! command -v flock >/dev/null 2>&1; then return 0; fi
+  exec 9>>"$dir/container.lock" || return 0
+  chmod 600 "$dir/container.lock"
+  tries=180
+  until flock -n 9; do
+    tries=$((tries - 1))
+    if [ "$tries" -eq 0 ]; then
+      echo "PayRam is being updated; the certificate is renewed tomorrow" >&2
+      return 1
+    fi
+    sleep 5
+  done
+}
+
 # The updater and the installer keep these next to PayRam while they replace it
 # (the second one can be left behind by a power loss: only a fresh one counts).
 being_updated() {
@@ -1885,12 +1906,15 @@ being_updated() {
 }
 case "$1" in
   stop)
+    updater_lock || exit 1
     if being_updated; then
       echo "PayRam is being updated; the certificate is renewed tomorrow" >&2
       exit 1
     fi
     if [ "$(docker inspect --type container --format '{{.State.Running}}' payram 2>/dev/null)" = true ]; then
       : > "$stopped"
+      # Keeps the lock (file 9) after this ends, until "start" or ten minutes later.
+      ( trap '' HUP INT TERM; n=600; while [ -e "$stopped" ] && [ "$n" -gt 0 ]; do sleep 1; n=$((n - 1)); done ) </dev/null >/dev/null 2>&1 &
       docker stop -t 60 payram >/dev/null
     fi ;;
   start)

@@ -93,6 +93,18 @@ check "and succeeded" grep -q "container updated successfully" "$WORK/both.log"
 check "with the new certificate" serves_new "$before"
 check "its copy of the database is of a stopped PayRam" on '[ ! -e "$(ls -d /root/.payram-backups/*/ | tail -1)data/db/postgres/postmaster.pid" ]'
 
+echo "--- a renewal and the updater at the same time"
+LOCK=/var/lib/payram-updater/container.lock
+ends_in "$A" 5; before="$(served)"
+on "(flock 9; sleep 20) 9>>$LOCK & sleep 1; (payram-certificate renew $A >/dev/null 2>&1; echo \$? > /tmp/renewed) & sleep 12; docker inspect -f '{{.State.Running}}' payram > /tmp/during; wait"
+check "while the updater works, the renewal leaves PayRam running" on 'grep -q true /tmp/during'
+check "and renews when the updater is done" serves_new "$before"
+check "the lock is free again" on "sleep 2; flock -n $LOCK true"
+ends_in "$A" 5; healthy
+on "(payram-certificate renew $A >/dev/null 2>&1 &); for i in \$(seq 100); do [ -e /var/lib/payram-certificate.stopped ] && break; sleep 0.1; done; curl -s -m 20 -X POST http://127.0.0.1:2567/upgrade/run -H 'Content-Type: application/json' -d '{\"requestedTarget\":\"3.14.0\"}'; sleep 2; curl -s http://127.0.0.1:2567/upgrade/status" > "$WORK/refused.log" 2>&1
+check "an update that starts during a renewal is refused, with nothing changed" grep -q 'CONCURRENCY_BLOCKED.*Nothing was changed' "$WORK/refused.log"
+check "and PayRam runs" healthy
+
 echo "--- changes"
 before="$(served)"; menu '5\n1\nnowhere.test\ny\na@b.test\n'
 check "a domain that does not lead here: nothing changes" serves_same "$before"
