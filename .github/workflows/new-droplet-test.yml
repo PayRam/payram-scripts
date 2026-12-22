@@ -1,0 +1,13 @@
+name: New droplet test
+on: { push: { branches: [test/new-droplet] } }
+permissions: { contents: read }
+jobs:
+  droplet:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: { repository: PayRam/payram-digitalocean, ref: dev/droplet-standard-install, path: droplet-repo }
+      - run: sudo bash tests/server/new-droplet.sh
