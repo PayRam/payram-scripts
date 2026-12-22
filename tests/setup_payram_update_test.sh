@@ -53,15 +53,19 @@ new_case() {
   CASE_DIR="$WORK_DIR/$CASE"
   STATE="$CASE_DIR/docker"
   HOME_DIR="$CASE_DIR/home"
-  mkdir -p "$STATE/images" "$HOME_DIR/.payraminfo"
+  mkdir -p "$STATE/images" "$HOME_DIR/.payraminfo" "$CASE_DIR/bin"
   : > "$STATE/calls"
+  # psql never reaches the network: a case that needs a server writes its own.
+  printf '#!/bin/bash\nexit 2\n' > "$CASE_DIR/bin/psql"; chmod +x "$CASE_DIR/bin/psql"
 }
 
-# add_container IMAGE "PORT TOKENS" [stopped]
+# add_container IMAGE "PORT TOKENS" [stopped]. Its environment holds
+# POSTGRES_SSLMODE=prefer, as every container this installer started has.
 add_container() {
   local token
   mkdir -p "$STATE/container"
   printf '%s' "$1" > "$STATE/container/image"
+  printf 'POSTGRES_SSLMODE=prefer\n' > "$STATE/container/env"
   : > "$STATE/container/ports"
   for token in $2; do printf '%s\n' "$token" >> "$STATE/container/ports"; done
   if [[ "${3:-running}" == "running" ]]; then touch "$STATE/container/running"; fi
@@ -82,6 +86,8 @@ add_image() {
 # write_config IMAGE_TAG RETAINED_PORTS: config.env as setup_payram.sh writes it.
 # RETAINED_PORTS "-" leaves the line out, like an install made before June 2026.
 write_config() {
+  mkdir -p "$HOME_DIR/.payram-core/db/postgres"
+  echo 17 > "$HOME_DIR/.payram-core/db/postgres/PG_VERSION"
   {
     echo "IMAGE_TAG=\"$1\""
     echo 'NETWORK_TYPE="mainnet"'
@@ -138,7 +144,7 @@ add_container_env() {
 run_setup() {
   : > "$STATE/calls"
   # shellcheck disable=SC2059
-  printf "$2" | FAKE_DOCKER_STATE="$STATE" PATH="$TESTS_DIR/fake-bin:$PATH" "$BASH_BIN" -c '
+  printf "$2" | FAKE_DOCKER_STATE="$STATE" PATH="$CASE_DIR/bin:$TESTS_DIR/fake-bin:$PATH" "$BASH_BIN" -c '
     set -euo pipefail
     source "$1"
     sleep() { :; }
@@ -370,7 +376,7 @@ test_same_version_pulls_missing_image_first() {
   add_container "$CURRENT" "$LEGACY_PORTS"
   run_update "2\n\n" 3.11.0
   expect_rc 0
-  expect_order "^docker pull $CURRENT" "^docker stop payram"
+  expect_order "^docker pull $CURRENT" "^docker stop .*payram"
   expect_order "^docker pull $CURRENT" "^docker rm"
   expect_container "$CURRENT" running
   expect_ports "$WEB_PORTS"
@@ -488,7 +494,7 @@ test_version_update_pulls_first_then_cleans() {
   add_image "$OLD"
   run_update "1\n\n" 3.11.0
   expect_rc 0
-  expect_order "^docker pull $NEXT" "^docker stop payram"
+  expect_order "^docker pull $NEXT" "^docker stop .*payram"
   expect_container "$NEXT" running
   expect_ports "$WEB_PORTS"
   expect_config IMAGE_TAG 3.11.0
@@ -1415,8 +1421,10 @@ test_downgrade_prepared_container_is_never_started_again() {
   expect_output "--tag=3.14.0"
 
   # Without a prepare, the old behaviour stays: an unremovable container is started again.
+  # (macOS: elsewhere a version update sets the old container aside instead.)
   new_case rm-fails-without-prepare
   write_config 3.12.0 "$WEB_PORTS"
+  set_config OS_FAMILY macos
   add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
   FAKE_RM_FAIL=1 run_update "1\n\n" 3.12.1
   expect_rc 1
@@ -1519,6 +1527,1152 @@ test_persist_install_key_refuses_a_value_that_is_not_one_line() {
   run_in_case_home 'AES_KEY="has space"; persist_install_key' ""
   if [[ "$RC" != 0 ]]; then pass; else fail "a key with a space was written"; fi
   if [[ -e "$(keys_dir)/install.key" ]]; then fail "a key file exists"; else pass; fi
+}
+
+# --- backup and way back ---------------------------------------------------------
+# A version update copies the stopped PayRam's data, sets the old container aside and
+# keeps the new version only if it answers. Every other way out puts the version and
+# the data that were there before back. Reported 2026-12-17: an install whose
+# database could not be exported within the updater's limit had no way to update.
+
+db_file() { printf '%s' "$HOME_DIR/.payram-core/db/postgres/payments"; }
+backups() { ls -d "$HOME_DIR/.payram-backups"/*/ 2>/dev/null; }
+expect_db() { if [[ "$(cat "$(db_file)")" == "$1" ]]; then pass; else fail "database is '$(cat "$(db_file)")', expected '$1'"; fi; }
+expect_no_previous() { if [[ -d "$STATE/previous" ]]; then fail "payram-previous is left behind"; else pass; fi; }
+# new_update_case NAME: PayRam 3.12.0 running, with data.
+new_update_case() {
+  new_case "$1"
+  write_config 3.12.0 "$WEB_PORTS"
+  add_container "$V312" "$WEB_PORTS"; add_image "$V312"; add_image_version "$V312" 3.12.0
+  echo "my payments" > "$(db_file)"
+  mkdir -p "$HOME_DIR/.payram-core/log"; echo "log line" > "$HOME_DIR/.payram-core/log/app.log"
+}
+# expect_back_on_312: the old version runs again with its data and settings.
+expect_back_on_312() {
+  expect_rc 1
+  expect_container "$V312" running
+  expect_db "my payments"
+  expect_config IMAGE_TAG 3.12.0
+  expect_ports "$WEB_PORTS"
+  expect_image "$V312"
+  expect_no_previous
+  expect_output "PayRam is running again on the version it had before"
+}
+
+test_version_update_backs_up_then_updates() {
+  new_update_case backup-then-update
+  mkdir -p "$HOME_DIR/.payram-backups/20260101-000000" "$HOME_DIR/.payram-backups/my-own-folder"
+  touch "$HOME_DIR/.payram-backups/20260101-000000/config.env"
+  FAKE_RUN_WRITES="$(db_file)" run_setup "ASSUME_YES=true; update_payram_container" "" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+  expect_order '^docker pull' '^docker stop -t 120 payram'
+  expect_order '^docker stop' '^docker rename payram payram-previous'
+  expect_order '^docker rename' '^docker run'
+  expect_order '^docker run' '^docker rm payram-previous$'
+  expect_not_called '^docker exec payram .*pg_dump'
+  expect_no_previous
+  local backup; backup="$(backups | grep -v -e 20260101 -e my-own-folder)"
+  if [[ "$(cat "$backup/data/db/postgres/payments")" == "my payments" ]]; then pass; else fail "the backup lacks the database"; fi
+  if [[ -s "$backup/data/keys/install.key" && -f "$backup/config.env" ]]; then pass; else fail "the backup lacks the key or config.env"; fi
+  if [[ -e "$backup/data/log" ]]; then fail "the backup has the logs"; else pass; fi
+  if [[ "$(file_mode "$backup")" == 700 ]]; then pass; else fail "the backup folder is readable by others"; fi
+  if [[ -e "$HOME_DIR/.payram-backups/20260101-000000" ]]; then fail "the earlier backup is still there"; else pass; fi
+  if [[ -d "$HOME_DIR/.payram-backups/my-own-folder" ]]; then pass; else fail "a folder this script did not make was removed"; fi
+}
+
+test_version_update_goes_back_when_the_new_version_never_answers() {
+  new_update_case back-never-answers
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_update "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_output "failed-version.log"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "the failed version's data was not kept"; fi
+  # The next try starts clean and works.
+  run_update "1\n\n" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+  expect_no_previous
+}
+
+test_version_update_goes_back_when_the_new_container_cannot_start() {
+  new_update_case back-run-fails
+  FAKE_RUN_FAIL=1 run_update "1\n\n" 3.14.0
+  expect_back_on_312
+}
+
+# A database kept on another disk through a link: the backup holds the files, not the link.
+test_version_update_backs_up_a_linked_database() {
+  new_update_case backup-linked-database
+  mv "$HOME_DIR/.payram-core/db" "$CASE_DIR/other-disk"; ln -s "$CASE_DIR/other-disk" "$HOME_DIR/.payram-core/db"
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_update "1\\n\\n" 3.14.0
+  expect_back_on_312
+}
+
+test_version_update_without_room_for_a_backup_changes_nothing() {
+  new_update_case backup-no-room
+  FAKE_DF_FREE_KB=1048576 run_setup 'check_disk_space_requirements() { :; }; check_disk_space_requirements_silent() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "Not enough free space for a backup"
+  expect_not_called '^docker stop'
+  expect_container "$V312" running
+  if [[ -n "$(backups)" ]]; then fail "an empty backup is left behind"; else pass; fi
+}
+
+test_version_update_goes_back_when_the_copy_fails() {
+  new_update_case back-copy-fails
+  echo secret > "$HOME_DIR/.payram-core/db/postgres/unreadable"; chmod 000 "$HOME_DIR/.payram-core/db/postgres/unreadable"
+  run_update "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_not_called '^docker rename'
+  if [[ -n "$(backups)" ]]; then fail "half a backup is left behind"; else pass; fi
+}
+
+test_version_update_goes_back_when_interrupted() {
+  local signal
+  for signal in INT TERM HUP; do
+    new_update_case "back-interrupted-$signal"
+    run_setup "copy_data_folder() { kill -$signal \$\$; }; update_payram_container" "1\n\n" 3.14.0
+    if [[ "$RC" != 0 ]]; then pass; else fail "exit status 0 after $signal"; fi
+    expect_container "$V312" running
+    expect_db "my payments"
+    expect_no_previous
+  done
+}
+
+test_version_update_exports_an_external_database() {
+  new_update_case external-export
+  set_config DB_HOST db.example.com
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_order '^docker exec payram sh -c .*pg_dump' '^docker stop'
+  expect_container payramapp/payram:3.14.0 running
+  if [[ "$(cat "$(backups)/database.dump")" == "the dump" ]]; then pass; else fail "no database.dump"; fi
+
+  new_update_case external-export-fails
+  set_config DB_HOST db.example.com
+  FAKE_DUMP_FAIL=1 run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_not_called '^docker stop'
+  expect_container "$V312" running
+  expect_output "lock timeout"
+  expect_output "--update --tag=3.14.0 --yes --database-backed-up"
+
+  new_update_case external-own-backup
+  set_config DB_HOST db.example.com
+  FAKE_DUMP_FAIL=1 run_setup 'tcp_check() { :; }; DATABASE_BACKED_UP=true; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_not_called 'pg_dump'
+  expect_container payramapp/payram:3.14.0 running
+}
+
+# Run by another user than the one who installed PayRam, the new container would be
+# given an empty folder and start with an empty database.
+test_version_update_refuses_a_folder_without_the_database() {
+  new_update_case database-elsewhere
+  rm -rf "$HOME_DIR/.payram-core/db"
+  run_update "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "would start empty"
+  expect_not_called '^docker stop'
+  expect_container "$V312" running
+}
+
+# --- external database TLS ----------------------------------------------------
+
+# external_case NAME MODE: a v3.14 install on an external database saved with MODE.
+external_case() {
+  new_case "$1"
+  write_config 3.14.0 "$WEB_PORTS"
+  set_config DB_HOST db.example.com
+  set_config POSTGRES_SSLMODE "$2"
+  add_key_file "$KEY" marker
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  printf 'POSTGRES_SSLMODE=%s\nPOSTGRES_HOST=db.example.com\n' "$2" > "$STATE/container/env"
+  add_image "$SECURITY_IMAGE"
+  # A stand-in psql (a server that takes every mode): no test reaches the network.
+  fake_psql disable allow prefer require verify-ca verify-full
+}
+
+# An existing install keeps its saved mode (new options stay off for it), and an
+# external database on a mode that can fall back to plain text is warned about
+# with the one-line fix. The fix, run as printed, moves it to require.
+test_external_database_keeps_its_mode_and_is_warned() {
+  external_case tls-existing-prefer prefer
+  run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE prefer
+  expect_config POSTGRES_SSLMODE prefer
+  expect_output "can be unencrypted (POSTGRES_SSLMODE=prefer)"
+  expect_output "sudo env POSTGRES_SSLMODE=require bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --update'"
+  expect_called "^docker restart payram"
+
+  POSTGRES_SSLMODE=require run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE require
+  expect_config POSTGRES_SSLMODE require
+  expect_called "^docker run .* -e POSTGRES_SSLMODE( |$)"
+  expect_no_output "can be unencrypted"
+
+  # The next update, with nothing in the environment, keeps require.
+  run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE require
+  expect_no_output "can be unencrypted"
+
+  for mode in disable allow; do
+    external_case "tls-existing-$mode" "$mode"
+    run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+    expect_rc 0
+    expect_output "can be unencrypted (POSTGRES_SSLMODE=$mode)"
+  done
+}
+
+# The bundled database is unchanged: prefer, no warning, and a mode that needs TLS
+# (which it does not use) is refused before anything changes.
+test_bundled_database_tls_is_unchanged() {
+  new_case tls-bundled
+  write_config 3.14.0 "$WEB_PORTS"
+  add_key_file "$KEY" marker
+  add_container "$SECURITY_IMAGE" "$WEB_PORTS"
+  add_image "$SECURITY_IMAGE"
+  run_update "2\n\n" 3.14.0
+  expect_rc 0
+  expect_no_output "can be unencrypted"
+  expect_container_env POSTGRES_SSLMODE prefer
+  POSTGRES_SSLMODE=verify-full run_update "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "the bundled database does not use"
+  expect_not_called "^docker (stop|rm|run|restart)"
+  expect_config POSTGRES_SSLMODE prefer
+}
+
+# Only the six libpq modes are accepted; config.env is sourced as root.
+test_database_sslmode_value_is_checked() {
+  external_case tls-bad-mode prefer
+  for bad in 'required' 'require"; touch x; "' '$(id)'; do
+    POSTGRES_SSLMODE="$bad" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+    expect_rc 1
+    expect_output "POSTGRES_SSLMODE must be one of"
+    expect_not_called "^docker (stop|rm|run|restart)"
+    expect_config POSTGRES_SSLMODE prefer
+  done
+}
+
+# fake_psql MODES...: a psql that connects only with these PGSSLMODE values (the
+# server's behaviour) and records the TLS settings of every attempt.
+fake_psql() {
+  mkdir -p "$CASE_DIR/bin"
+  printf '%s\n' "$@" > "$CASE_DIR/psql-accepts"
+  : > "$CASE_DIR/psql-attempts"
+  cat > "$CASE_DIR/bin/psql" <<EOF
+#!/bin/bash
+env | grep -E '^PGSSL' | sort > "$CASE_DIR/psql-env"
+echo "\${PGSSLMODE:-}" >> "$CASE_DIR/psql-attempts"
+grep -qx -- "\${PGSSLMODE:-}" "$CASE_DIR/psql-accepts" && exit 0
+# A server that takes prefer but not require has no TLS: say it as libpq does.
+case "\${PGSSLMODE:-}" in require|verify-*)
+  if grep -qx prefer "$CASE_DIR/psql-accepts" && ! grep -qx require "$CASE_DIR/psql-accepts"; then
+    echo 'psql: error: connection to server at "db.example.com", port 5432 failed: server does not support SSL, but SSL was required' >&2
+  fi ;;
+esac
+echo 'psql: error: connection to server failed: FATAL:  password authentication failed for user "payram"' >&2
+exit 2
+EOF
+  chmod +x "$CASE_DIR/bin/psql"
+}
+expect_psql_env() {
+  local actual
+  actual="$(tr '\n' ' ' < "$CASE_DIR/psql-env" 2>/dev/null | sed 's/ *$//')"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "psql ran with '$actual', expected '$1'"; fi
+}
+expect_psql_attempts() {
+  local actual
+  actual="$(tr '\n' ' ' < "$CASE_DIR/psql-attempts" 2>/dev/null | sed 's/ *$//')"
+  if [[ "$actual" == "$1" ]]; then pass; else fail "psql tried '$actual', expected '$1'"; fi
+}
+# new_ca FILE: a self-signed CA certificate.
+new_ca() {
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CASE_DIR/ca.key" -out "$1" -days 2 -subj "/CN=test database CA" >/dev/null 2>&1
+}
+# data_folder_ca: the CA certificate in the data folder, as the operator puts it.
+data_folder_ca() {
+  mkdir -p "$HOME_DIR/.payram-core/tls"
+  new_ca "$HOME_DIR/.payram-core/tls/db-ca.crt"
+}
+EXTERNAL_LOGIN="db.example.com\n5432\npayram\npayram\nsecret\n"
+run_external_setup() {  # KEYSTROKES (after the login)
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'get_payram_directories; configure_external_database; echo "MODE=$POSTGRES_SSLMODE"' "$EXTERNAL_LOGIN${1:-}"
+}
+
+# A new external database is not asked about TLS: the installer connects with the
+# strongest mode that works. Without a CA file: require (encrypted), and prefer
+# only when the server offers no TLS, with a warning and the fix.
+test_new_external_database_chooses_tls_without_asking() {
+  new_case tls-auto-require
+  fake_psql require prefer
+  run_external_setup
+  expect_rc 0
+  expect_output "MODE=require"
+  expect_psql_attempts "require"
+  expect_psql_env "PGSSLMODE=require"
+  expect_output "Encrypted, never plain text (require)"
+  expect_no_output "Select option"
+
+  new_case tls-auto-no-tls-server
+  fake_psql prefer disable
+  run_external_setup
+  expect_rc 0
+  expect_output "MODE=prefer"
+  expect_psql_attempts "require prefer"
+  expect_output "does not offer TLS"
+
+  # Wrong login: no mode connects, the operator is told and asked to retry (n).
+  new_case tls-auto-wrong-login
+  fake_psql
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "Database connection failed"
+  expect_output "PostgreSQL said: psql: error: connection to server failed: FATAL:  password authentication failed"
+  expect_psql_attempts "require"
+}
+
+# With the provider's CA certificate in the data folder: verify-full; require
+# (chain checked against the file) when the certificate's name differs from the
+# host; an error, never plain text, when the file does not match the server; and
+# an error for a file that is not a usable certificate.
+test_new_external_database_verifies_with_the_ca_file() {
+  local ca
+  new_case tls-auto-verify-full
+  data_folder_ca
+  ca="$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql verify-full require prefer
+  run_external_setup
+  expect_rc 0
+  expect_output "MODE=verify-full"
+  expect_psql_attempts "verify-full"
+  expect_psql_env "PGSSLMODE=verify-full PGSSLROOTCERT=$ca"
+  expect_output "certificate and name are verified"
+
+  # Signed by the CA but issued to another name: verify-ca, which still fails
+  # closed if the file goes later (require would not).
+  new_case tls-auto-name-mismatch
+  data_folder_ca
+  fake_psql verify-ca require prefer
+  run_external_setup
+  expect_rc 0
+  expect_output "MODE=verify-ca"
+  expect_psql_attempts "verify-full verify-ca"
+  expect_output "not issued to db.example.com"
+
+  # The server accepts require, but only without the (wrong) CA file: the fake
+  # psql refuses any attempt that names it, as libpq does.
+  new_case tls-auto-wrong-ca
+  data_folder_ca
+  fake_psql require
+  sed -i.bak 's|^grep -qx|[[ -z "${PGSSLROOTCERT:-}" ]] \&\& grep -qx|' "$CASE_DIR/bin/psql"
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "does not match your database's certificate"
+  expect_psql_attempts "verify-full verify-ca require"
+  expect_psql_env "PGSSLMODE=require"
+
+  new_case tls-auto-junk-ca
+  mkdir -p "$HOME_DIR/.payram-core/tls"
+  echo "not a certificate" > "$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql require prefer
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "is not a usable CA certificate"
+  expect_psql_attempts ""
+
+  new_case tls-auto-linked-ca
+  mkdir -p "$HOME_DIR/.payram-core/tls" "$CASE_DIR/elsewhere"
+  new_ca "$CASE_DIR/elsewhere/ca.pem"
+  ln -s "$CASE_DIR/elsewhere/ca.pem" "$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql verify-full require prefer
+  run_external_setup "n\n"
+  expect_rc 1
+  expect_output "is not a usable CA certificate"
+}
+
+# POSTGRES_SSLMODE given to the run (advanced) is used as given and never
+# weakened: if the server refuses it, the setup stops instead of stepping down.
+test_new_external_database_explicit_mode_is_never_weakened() {
+  new_case tls-explicit-verify-full
+  fake_psql verify-full require prefer
+  POSTGRES_SSLMODE=verify-full run_external_setup
+  expect_rc 0
+  expect_output "MODE=verify-full"
+  if grep -q -E '^PGSSLROOTCERT=/etc/(ssl|pki)/' "$CASE_DIR/psql-env"; then pass; else fail "no system CA bundle for verify-full: $(cat "$CASE_DIR/psql-env")"; fi
+
+  new_case tls-explicit-require-no-tls-server
+  fake_psql prefer
+  POSTGRES_SSLMODE=require run_external_setup "n\n"
+  expect_rc 1
+  expect_psql_attempts "require"
+  expect_output "You set POSTGRES_SSLMODE=require"
+
+  new_case tls-explicit-disable
+  fake_psql disable
+  POSTGRES_SSLMODE=disable run_external_setup
+  expect_rc 0
+  expect_output "MODE=disable"
+  expect_output "can be unencrypted"
+}
+
+# Every updater since v0.2.3 runs pg_dump with the environment of
+# /etc/payram/updater.env, so one marked PGSSLROOTCERT line there lets an
+# updater of any version check the database the way PayRam does. The line
+# follows the install; an operator's own line is never touched.
+test_updater_env_follows_the_database_ca() {
+  local envf ca
+  new_case tls-updater-env
+  envf="$CASE_DIR/updater.env"
+  printf 'UPDATER_PORT=2567\nPOLICY_URL=https://example.test/policy.json\n' > "$envf"
+  chmod 600 "$envf"
+  data_folder_ca
+  ca="$HOME_DIR/.payram-core/tls/db-ca.crt"
+  local sync='get_payram_directories; restart_updater_for_env() { echo RESTARTED; }; DB_HOST=db.example.com; sync_updater_database_ca'
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  expect_rc 0
+  if grep -qx "PGSSLROOTCERT=\"$ca\"" "$envf"; then pass; else fail "no CA line in updater.env: $(cat "$envf")"; fi
+  if grep -qx "UPDATER_PORT=2567" "$envf"; then pass; else fail "updater.env lost a setting"; fi
+  if [[ "$(file_mode "$envf")" == 600 ]]; then pass; else fail "updater.env is not 0600"; fi
+  expect_output "RESTARTED"
+
+  # Nothing changed: no rewrite, no restart.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  expect_no_output "RESTARTED"
+  if [[ "$(grep -c '^PGSSLROOTCERT=' "$envf")" == 1 ]]; then pass; else fail "the line was added twice"; fi
+
+  # The CA file removed, require: the line goes.
+  rm -f "$ca"
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "the line stayed without a CA file"; else pass; fi
+  if grep -qF "kept in step by setup_payram.sh" "$envf"; then fail "the marker stayed"; else pass; fi
+  expect_output "RESTARTED"
+
+  # verify-full without a file: the system bundle.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "$sync" ""
+  if grep -q -E '^PGSSLROOTCERT="/etc/(ssl|pki)/' "$envf"; then pass; else fail "no system bundle line: $(cat "$envf")"; fi
+
+  # A container with a CA setting of its own: no line, or it would win over that file.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "PGSSLROOTCERT=/root/payram/rds.pem; $sync" ""
+  if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "the line hides the container's own CA: $(cat "$envf")"; else pass; fi
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=verify-full run_setup "$sync" ""
+
+  # The bundled database: no line.
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=prefer run_setup 'get_payram_directories; restart_updater_for_env() { echo RESTARTED; }; DB_HOST=localhost; sync_updater_database_ca' ""
+  if grep -q '^PGSSLROOTCERT=' "$envf"; then fail "a bundled install got a CA line"; else pass; fi
+
+  # An operator's own line is left alone.
+  printf 'PGSSLROOTCERT=/opt/my-ca.pem\n' >> "$envf"
+  data_folder_ca
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  if [[ "$(grep '^PGSSLROOTCERT=' "$envf")" == "PGSSLROOTCERT=/opt/my-ca.pem" ]]; then pass; else fail "the operator's line was changed: $(cat "$envf")"; fi
+  expect_output "sets its own PGSSLROOTCERT"
+  expect_no_output "RESTARTED"
+
+  # No updater installed (no env file): nothing is created.
+  rm -f "$envf"
+  UPDATER_ENV_FILE="$envf" POSTGRES_SSLMODE=require run_setup "$sync" ""
+  if [[ -e "$envf" ]]; then fail "an env file was created"; else pass; fi
+}
+
+# The update's own backup of an external database runs pg_dump in the container
+# with the TLS settings payram-core uses.
+test_external_database_export_uses_the_ca_file() {
+  new_update_case tls-export
+  set_config DB_HOST db.example.com
+  set_config POSTGRES_SSLMODE verify-full
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_called '^docker exec payram sh -c ca="\$\{PAYRAM_DATA_DIR:-/root/payram\}/tls/db-ca.crt"; case "\$\{POSTGRES_SSLMODE:-prefer\}" in require\|verify-\*\) .*export PGSSLROOTCERT="\$ca"; .*verify-\*\) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt .*pg_dump'
+}
+
+# A config.env with no POSTGRES_SSLMODE line and no container to read it from
+# keeps prefer, what the installer always passed: never disable by omission.
+test_missing_saved_sslmode_keeps_prefer() {
+  new_case tls-no-saved-mode
+  write_config 3.14.0 "$WEB_PORTS"
+  sed -i.bak '/^POSTGRES_SSLMODE=/d' "$HOME_DIR/.payraminfo/config.env"
+  set_config DB_HOST db.example.com
+  add_key_file "$KEY" marker
+  add_image "$SECURITY_IMAGE"
+  # No container: the readiness check asks to continue (y), then keep 3.14.0.
+  run_setup 'tcp_check() { :; }; update_payram_container' "y\n2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE prefer
+  expect_config POSTGRES_SSLMODE prefer
+}
+
+# An installer update of an external install with a CA file brings the updater's
+# env file in step, whether or not the newest updater could be installed.
+test_update_brings_the_updater_env_in_step() {
+  local envf
+  for outcome in installed failed; do
+    external_case "tls-update-updater-env-$outcome" require
+    envf="$CASE_DIR/updater.env"
+    printf 'UPDATER_PORT=2567\n' > "$envf"
+    data_folder_ca
+    local stub='install_payram_updater() { return 0; }'
+    [[ "$outcome" == failed ]] && stub='install_payram_updater() { return 1; }'
+    UPDATER_ENV_FILE="$envf" run_setup "tcp_check() { :; }; restart_updater_for_env() { echo RESTARTED; }; $stub; update_payram_container" "2\n\n" 3.14.0
+    expect_rc 0
+    if grep -qx "PGSSLROOTCERT=\"$HOME_DIR/.payram-core/tls/db-ca.crt\"" "$envf"; then pass; else fail "updater.env not in step: $(cat "$envf")"; fi
+    expect_output "RESTARTED"
+  done
+}
+
+# An update never leaves PayRam unable to reach its database: new TLS settings
+# (a mode from the fix command, a CA file put in later) are tried from the host
+# first, and the update stops before anything changes when they fail where the
+# current settings work. With no TLS change, nothing is tried (as before).
+test_update_checks_new_tls_settings_first() {
+  external_case tls-preflight-no-change prefer
+  fake_psql
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_psql_attempts ""
+
+  external_case tls-preflight-ok prefer
+  fake_psql require prefer
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_psql_attempts "require"
+  expect_container_env POSTGRES_SSLMODE require
+
+  external_case tls-preflight-server-without-tls prefer
+  fake_psql prefer
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "turn on TLS (SSL) at the database first. Nothing was changed."
+  expect_not_called "^docker (stop|rm|run|restart)"
+  expect_container_env POSTGRES_SSLMODE prefer
+  expect_config POSTGRES_SSLMODE prefer
+
+  external_case tls-preflight-wrong-ca require
+  data_folder_ca
+  fake_psql require
+  sed -i.bak 's|^grep -qx|[[ -z "${PGSSLROOTCERT:-}" ]] \&\& grep -qx|' "$CASE_DIR/bin/psql"
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "refuses POSTGRES_SSLMODE=require with the CA certificate"
+  expect_not_called "^docker (stop|rm|run|restart)"
+
+  external_case tls-preflight-junk-ca require
+  mkdir -p "$HOME_DIR/.payram-core/tls"; echo junk > "$HOME_DIR/.payram-core/tls/db-ca.crt"
+  fake_psql require
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "is not a usable CA certificate"
+  expect_not_called "^docker (stop|rm|run|restart)"
+
+  # This host cannot reach the database at all: it cannot judge, so the update goes on.
+  external_case tls-preflight-unreachable prefer
+  fake_psql
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_output "Could not reach your database to check its TLS settings"
+  expect_container_env POSTGRES_SSLMODE require
+}
+
+# A require that fails for another reason (a login error, a dropped connection)
+# is reported, never taken as "the server has no TLS": no step down to prefer.
+test_new_external_database_only_steps_down_when_the_server_has_no_tls() {
+  new_case tls-auto-flaky
+  fake_psql prefer require
+  # The first require attempt fails (as a network blip would), then any works.
+  sed -i.bak 's|^grep -qx -- |[[ -f "'"$CASE_DIR"'/blip-done" ]] \&\& grep -qx -- |; s|^# A server that takes|touch "'"$CASE_DIR"'/blip-done"\n# A server that takes|' "$CASE_DIR/bin/psql"
+  run_external_setup "y\n$EXTERNAL_LOGIN"
+  expect_rc 0
+  expect_output "MODE=require"
+  expect_psql_attempts "require require"
+  expect_no_output "does not offer TLS"
+}
+
+# prefer, allow and disable never name the CA file (PayRam does not verify then,
+# and libpq would verify against it and fall back to plain text on a mismatch).
+test_plaintext_modes_never_use_the_ca_file() {
+  new_case tls-prefer-no-ca
+  data_folder_ca
+  fake_psql prefer
+  POSTGRES_SSLMODE=prefer run_external_setup
+  expect_rc 0
+  expect_psql_env "PGSSLMODE=prefer"
+}
+
+# An update never weakens the running container's encryption unasked: a
+# config.env that says prefer while PayRam runs require keeps require.
+test_update_never_weakens_tls_unasked() {
+  external_case tls-no-weakening prefer
+  printf 'POSTGRES_SSLMODE=require\nPOSTGRES_HOST=db.example.com\n' > "$STATE/container/env"
+  PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_output "keeping require"
+  expect_container_env POSTGRES_SSLMODE require
+  expect_not_called "^docker (rm|run)"
+  # Asked for on this run, it is done.
+  POSTGRES_SSLMODE=prefer PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE prefer
+}
+
+# --unattended asks nothing: built-in database, or the one in POSTGRES_*.
+test_new_install_without_questions() {
+  local answers='is_port_free() { :; }; uname() { echo Linux; }; UNATTENDED=true; get_payram_directories; configure_database; configure_ssl; configure_port_mapping; generate_aes_key; echo "chose $DB_HOST/$DB_NAME ${POSTGRES_SSLMODE:-} ports $PRIMARY_PORT_MAPPING"'
+  new_case unattended-built-in
+  run_setup "$answers" ""
+  expect_rc 0
+  expect_output "chose localhost/payram prefer ports 80:80"
+
+  new_case unattended-external
+  fake_psql require
+  POSTGRES_HOST=db.example.com POSTGRES_DATABASE=shop POSTGRES_USERNAME=u POSTGRES_PASSWORD=pw run_setup "$answers" ""
+  expect_rc 0
+  expect_output "chose db.example.com/shop require ports 80:80"
+
+  new_case unattended-external-incomplete
+  POSTGRES_HOST=db.example.com run_setup "$answers" ""
+  expect_rc 1
+  expect_output "POSTGRES_DATABASE must be set too"
+}
+
+# config.env is read as shell code by every run: whatever a value holds comes
+# back as it was, and is never executed.
+test_config_keeps_every_character() {
+  local value='a"b$c`touch '"$WORK_DIR"'/ran`d\e$(touch '"$WORK_DIR"'/ran)'"'"'f $%k'
+  new_case config-characters
+  VALUE="$value" run_setup 'get_payram_directories; DB_PASSWORD="$VALUE"; AES_KEY="$VALUE"; OS_FAMILY=debian; OS_DISTRO=ubuntu; save_configuration; DB_PASSWORD=""; AES_KEY=""; load_configuration; [[ "$DB_PASSWORD" == "$VALUE" && "$AES_KEY" == "$VALUE" ]] && echo "every character kept"' ""
+  expect_rc 0
+  expect_output "every character kept"
+  if [[ -e "$WORK_DIR/ran" ]]; then fail "a value in config.env was executed"; else pass; fi
+}
+
+# An install that stopped before PayRam first ran is not an installation; its
+# key is used again. Neither is a CA certificate copied there first.
+test_an_unfinished_install_can_be_run_again() {
+  local ask='check_existing_installation; UNATTENDED=true; generate_aes_key; echo "key $AES_KEY"'
+  new_case unfinished-install
+  mkdir -p "$HOME_DIR/.payram-core/keys" "$HOME_DIR/.payram-core/tls"; rmdir "$HOME_DIR/.payraminfo"
+  printf 'first-key' > "$HOME_DIR/.payram-core/keys/install.key"
+  run_setup "$ask" ""
+  expect_rc 0
+  expect_output "key first-key"
+
+  new_case finished-install
+  rmdir "$HOME_DIR/.payraminfo"; mkdir -p "$HOME_DIR/.payram-core/db"
+  run_setup "$ask" ""
+  expect_output "EXISTING PAYRAM INSTALLATION"
+  expect_no_output "key first-key"
+}
+
+# A certificate added to an install that started without one: HTTPS is published.
+test_adding_a_certificate_publishes_443() {
+  local add='get_payram_directories; load_configuration; SSL_CERT_PATH=/etc/letsencrypt/live/x; reconfigure_container'
+  new_update_case ssl-added-later
+  set_config RETAINED_PORTS "80:80"; : > "$STATE/container/ports"; echo 80:80 > "$STATE/container/ports"
+  run_setup "is_port_free() { :; }; $add" ""
+  expect_rc 0
+  expect_ports "80:80 443:443"
+  expect_config RETAINED_PORTS "80:80 443:443"
+
+  new_update_case ssl-443-in-use
+  set_config RETAINED_PORTS "80:80"; echo 80:80 > "$STATE/container/ports"
+  run_setup "is_port_free() { return 1; }; $add" ""
+  expect_rc 0
+  expect_ports "80:80"
+  expect_output "Port 443 is in use"
+}
+
+# The data folder is on a disk of its own: nothing of it moves to the backup's disk.
+test_way_back_with_the_data_on_another_disk() {
+  new_update_case back-other-disk
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
+  if [[ -d "$HOME_DIR/.payram-backups/$(basename "$(ls -d "$HOME_DIR/.payram-backups"/*/ | tail -1)")/data/db/postgres" ]]; then pass; else fail "the backup was moved, not copied"; fi
+
+  # The database folder is a link to that disk.
+  new_update_case back-linked-disk
+  mv "$HOME_DIR/.payram-core/db/postgres" "$CASE_DIR/disk"; ln -s "$CASE_DIR/disk" "$HOME_DIR/.payram-core/db/postgres"
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
+
+  # No room for what the failed version wrote: that goes, the data comes back.
+  new_update_case back-other-disk-full
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; docker() { if [[ "$1" == run ]]; then export FAKE_DF_FREE_KB=10; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+}
+
+# HTTPS is configured but its certificate files are gone: PayRam serves HTTP, and
+# a version that works is not taken for one that failed.
+test_update_counts_http_when_the_certificate_is_gone() {
+  new_update_case https-files-gone
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/gone.example.com; set_config SSL_MODE custom
+  run_setup 'docker() { if [[ "$*" == *https://localhost* ]]; then return 1; fi; command docker "$@"; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+}
+
+# An update never makes a new install key: the data needs the one it has.
+test_update_takes_the_install_key_from_the_container_or_stops() {
+  local key_file
+  new_update_case key-in-container-only; key_file="$HOME_DIR/$KEYS_REL/install.key"
+  set_config AES_KEY ""; rm -f "$key_file"; echo "AES_KEY=the-running-key" > "$STATE/container/env"
+  run_update "1\n\n" 3.14.0
+  expect_rc 0
+  if [[ "$(cat "$key_file")" == the-running-key ]]; then pass; else fail "install.key is not the running key"; fi
+
+  new_update_case key-nowhere; key_file="$HOME_DIR/$KEYS_REL/install.key"
+  set_config AES_KEY ""; rm -f "$key_file"; : > "$STATE/container/env"
+  run_update "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "install key was not found"
+  expect_not_called '^docker (stop|rm|run|rename)'
+  if [[ -e "$key_file" ]]; then fail "a new key was made"; else pass; fi
+}
+
+# config.env has another database password than PayRam runs with.
+test_update_tries_a_saved_password_that_differs() {
+  external_case saved-password-wrong require
+  echo "POSTGRES_PASSWORD=the-real-one" >> "$STATE/container/env"; fake_psql none
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "the saved one does not work"
+  expect_not_called '^docker (stop|rm|run|rename)'
+
+  external_case saved-host-wrong require
+  printf 'POSTGRES_HOST=other.example.com\nPOSTGRES_PASSWORD=test-db-password\n' > "$STATE/container/env"; fake_psql none
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "the saved one does not work"
+
+  external_case saved-password-changed require
+  echo "POSTGRES_PASSWORD=the-old-one" >> "$STATE/container/env"
+  add_image payramapp/payram:3.14.1; add_image_version payramapp/payram:3.14.1 3.14.1
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 0
+}
+
+# A new install with a private CA on a version that does not read the file yet.
+test_new_install_with_a_ca_file_before_3_15() {
+  new_case new-install-ca-3.14
+  add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
+  data_folder_ca
+  run_setup 'IMAGE_TAG=3.14.0; DB_HOST=db.example.com; DB_PORT=5432; DB_NAME=n; DB_USER=u; DB_PASSWORD=p; get_payram_directories; POSTGRES_SSLMODE=verify-full; check_database_with_new_image new-install; echo "MODE=$POSTGRES_SSLMODE"' ""
+  expect_output "MODE=require"
+  expect_output "does not check its certificate"
+}
+
+# A colon or a backslash in the password reaches psql as it is.
+test_database_password_with_colon_and_backslash() {
+  new_case pgpass; fake_psql prefer
+  printf '#!/bin/bash\ncat "$PGPASSFILE" > "%s"\n' "$CASE_DIR/pgpass" > "$CASE_DIR/bin/psql"
+  run_setup 'get_payram_directories; POSTGRES_SSLMODE=prefer; DB_HOST=h; DB_PORT=5432; DB_NAME=n; DB_USER=u; DB_PASSWORD="a:b\\c"; test_postgres_connection' ""
+  expect_rc 0
+  if [[ "$(cat "$CASE_DIR/pgpass")" == 'h:5432:n:u:a\:b\\c' ]]; then pass; else fail "pgpass: $(cat "$CASE_DIR/pgpass")"; fi
+}
+
+# The data from before an update could not be put back: PayRam stays stopped
+# rather than run the old version on the new version's database.
+test_undo_never_starts_on_half_restored_data() {
+  new_update_case undo-move-fails
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 run_setup 'mv() { case "$*" in */data/db*) return 1 ;; esac; command mv "$@"; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "could not be put back"
+  expect_not_called '^docker start payram$'
+  run_update "y\n1\n\n" 3.14.0
+  expect_rc 1
+  expect_not_called '^docker run'
+}
+
+# Nor does the HTTPS menu start PayRam on it.
+test_https_menu_refuses_half_restored_data() {
+  new_update_case ssl-half-restored
+  echo /somewhere > "$HOME_DIR/.payraminfo/.putting-data-back"
+  run_setup 'get_payram_directories; load_configuration; reconfigure_container' ""
+  expect_rc 1
+  expect_not_called '^docker (stop|rm|run|start)'
+}
+
+# Reset shows what it deletes and does nothing without the word.
+test_reset_asks_first() {
+  new_update_case reset-no
+  run_setup 'reset_payram_environment || true' "no\nno\n"
+  expect_output "permanently delete ALL PayRam data"
+  expect_output ".payram-backups"
+  expect_no_output "unbound variable"
+  expect_not_called '^docker (stop|rm)'
+  expect_db "my payments"
+}
+
+# No cron is a warning, never the end of an install.
+test_new_install_goes_on_without_cron() {
+  new_case install-no-cron; certificate_tools
+  NO_CRON=1 run_setup "$CERT"' OS_FAMILY=debian; install_certbot() { :; }; generate_letsencrypt_cert() { :; }; configure_ssl_letsencrypt; echo "went on with $SSL_CERT_PATH"' "pay.example.com\na@example.com\ny\n"
+  expect_rc 0
+  expect_output "NOT renewed by itself"
+  expect_output "went on with /etc/letsencrypt/live/pay.example.com"
+}
+
+# The updater and this script never change PayRam at the same time.
+test_update_and_updater_never_overlap() {
+  command -v flock >/dev/null 2>&1 || return 0   # macOS: no updater service there
+  local setup='UPDATER_ENV_FILE="$2/updater.env"; tcp_check() { :; };'
+  new_update_case updater-busy
+  mkdir "$CASE_DIR/state"; echo "STATE_DIR=$CASE_DIR/state" > "$CASE_DIR/updater.env"
+  (flock 9; sleep 20) 9>>"$CASE_DIR/state/container.lock" &
+  local holder=$!; sleep 1
+  run_setup "${setup//\$2/$CASE_DIR}"' update_payram_container' "1\n\n" 3.14.0
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  expect_rc 1
+  expect_output "still being updated. Nothing was changed"
+  expect_not_called '^docker (stop|rm|run)'
+
+  new_update_case updater-idle
+  mkdir "$CASE_DIR/state"; echo "STATE_DIR=$CASE_DIR/state" > "$CASE_DIR/updater.env"
+  run_setup "${setup//\$2/$CASE_DIR}"' docker() { if [[ "$1" == stop ]]; then if flock -n '"$CASE_DIR"'/state/container.lock true; then echo "NOT HELD" >&2; else echo "held at the stop" >&2; fi; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_output "held at the stop"
+  expect_no_output "NOT HELD"
+  if flock -n "$CASE_DIR/state/container.lock" true; then pass; else fail "the lock is still held"; fi
+}
+
+# The new version cannot even be started: back at once, not after ten minutes.
+test_update_goes_back_at_once_when_the_start_fails() {
+  new_update_case start-refused
+  FAKE_RUN_FAIL=1 run_setup 'sleep() { [[ "$1" != 5 ]] || echo waited; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "could not be started"
+  expect_container "$V312" running
+  expect_db "my payments"
+}
+
+# The way back of an earlier update stopped half way: never start on what is
+# there, empty or without its key, whatever is missing.
+test_no_start_while_data_is_being_put_back() {
+  new_update_case way-back-cut-off
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 run_setup 'mv() { case "$*" in */data/keys*) kill -KILL $$ ;; esac; command mv "$@"; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0 2>/dev/null
+  if [[ -f "$HOME_DIR/.payraminfo/.putting-data-back" ]]; then pass; else fail "no marker while the data was moved"; fi
+  run_update "y\n1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "stopped while it was putting PayRam's data back"
+  expect_not_called '^docker run'
+  if [[ -e "$HOME_DIR/.payram-core/keys/install.key" ]]; then fail "a new install key was made"; else pass; fi
+}
+
+# A first install whose container did not start goes on with --update, unasked.
+test_a_first_install_that_did_not_start_goes_on() {
+  new_case first-start-refused
+  FAKE_RUN_FAIL=1 run_setup 'OS_FAMILY=debian; OS_DISTRO=ubuntu; get_payram_directories; UNATTENDED=true; configure_internal_database; PRIMARY_PORT_MAPPING=80:80; IMAGE_TAG=3.14.0; deploy_payram_container' ""
+  expect_rc 1
+  run_setup 'UNATTENDED=true; ASSUME_YES=true; docker rm -f payram; update_payram_container' "" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+}
+
+# --- the certificate's renewal (with real certbot and PayRam: tests/https) ---
+
+# certificate_tools: the real script in this case's folder, with a stand-in
+# certbot that runs the hooks only when $DUE is set and fails when $FAILS is.
+certificate_tools() {
+  cat > "$CASE_DIR/bin/certbot" <<'EOF'
+#!/bin/bash
+echo "certbot $*" >> "$FAKE_DOCKER_STATE/calls"
+while [[ $# -gt 0 ]]; do case "$1" in --pre-hook) pre="$2"; shift ;; --post-hook) post="$2"; shift ;; esac; shift; done
+[[ -n "${DUE:-}" ]] || exit 0
+$pre; echo "port 80 free: $([[ -f "$FAKE_DOCKER_STATE/container/running" ]] && echo no || echo yes)" >> "$FAKE_DOCKER_STATE/calls"
+$post; [[ -z "${FAILS:-}" ]]
+EOF
+  chmod +x "$CASE_DIR/bin/certbot"
+  CERT='CERTIFICATE_SCRIPT="$2/payram-certificate"; CERTIFICATE_JOB="$2/job"; CERTIFICATE_JOB_ALPINE="$2/no-alpine"; CERTIFICATE_STOPPED="$2/payram-certificate.stopped"; ensure_cron() { [[ -z "${NO_CRON:-}" ]]; }; cron_runs() { ensure_cron; };
+    certificate_script_real="$(certificate_script)"; certificate_script() { printf "%s\n" "${certificate_script_real//\/var\/lib/$2}"; };'
+  CERT="${CERT//\$2/$CASE_DIR}"
+}
+
+test_renewal_pauses_payram_only_when_due() {
+  new_update_case renew-due; certificate_tools
+  DUE=1 run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_called 'port 80 free: yes'
+  expect_order '^docker stop' '^docker start payram'
+  expect_container "$V312" running
+  if grep -q "root $CASE_DIR/payram-certificate renew pay.example.com$" "$CASE_DIR/job"; then pass; else fail "no daily job"; fi
+
+  new_update_case renew-not-due; certificate_tools
+  run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_not_called '^docker (stop|start)'
+
+  new_update_case renew-fails; certificate_tools
+  DUE=1 FAILS=1 run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  if [[ "$RC" != 0 ]]; then pass; else fail "a failed renewal ends with 0"; fi
+  expect_container "$V312" running
+}
+
+# An update stops PayRam to copy its data: a renewal then must not start it.
+test_renewal_never_starts_payram_it_did_not_stop() {
+  new_update_case renew-during-update; certificate_tools
+  DUE=1 run_setup "$CERT"' setup_certbot_renewal pay.example.com; docker stop payram; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_not_called '^docker start'
+
+  new_update_case renew-after-power-loss; certificate_tools
+  run_setup "$CERT"' setup_certbot_renewal pay.example.com; "$CERTIFICATE_SCRIPT" stop; "$CERTIFICATE_SCRIPT" renew pay.example.com' ""
+  expect_rc 0
+  expect_container "$V312" running
+}
+
+# Which certificates --update repairs: those this installer made. $1 of the
+# case: SSL_MODE; $2: how certbot's record says it was made (- for no record).
+test_update_repairs_only_our_own_certificates() {
+  # Reads the case's own record instead of /etc/letsencrypt/renewal, with the real patterns.
+  local repair='get_payram_directories; load_configuration;
+    grep() { local a=(); for x; do a+=("${x/\/etc\/letsencrypt\/renewal/$RECORDS}"); done; command grep "${a[@]}"; };
+    openssl() { [[ "$*" != *checkend* || -z "${ENDS_SOON:-}" ]]; }; repair_certificate_renewal'
+  record() { mkdir -p "$CASE_DIR/records"; export RECORDS="$CASE_DIR/records"; [[ "$1" == - ]] || printf '[renewalparams]\nauthenticator = %s\n%s\n' "$1" "${2:-}" > "$RECORDS/pay.example.com.conf"; }
+  local mode record expected
+  while read -r mode record expected; do
+    new_update_case "repair-$mode-$record"; certificate_tools
+    set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+    [[ "$mode" == old ]] || set_config SSL_MODE "$mode"   # before 2026 the mode was not saved
+    record "$record"; run_setup "$CERT $repair" ""
+    expect_rc 0
+    if [[ "$expected" == repaired ]]; then expect_config SSL_MODE letsencrypt; expect_called 'certbot renew --cert-name pay.example.com .*--dry-run'
+    else expect_not_called '^certbot'; if [[ -e "$CASE_DIR/job" ]]; then fail "a job was made"; else pass; fi; fi
+  done <<'EOF'
+letsencrypt standalone repaired
+old standalone repaired
+custom standalone untouched
+letsencrypt webroot untouched
+old - untouched
+EOF
+  new_update_case repair-twice; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+  record standalone; run_setup "$CERT $repair; repair_certificate_renewal" ""
+  if [[ "$(grep -c '^certbot' "$STATE/calls")" == 1 ]]; then pass; else fail "tested more than once"; fi
+
+  # Cannot be renewed: the update still succeeds, and says so.
+  new_update_case repair-fails; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+  record standalone; DUE=1 FAILS=1 ENDS_SOON=1 run_setup "$CERT $repair" ""
+  expect_rc 0
+  expect_output "could not be renewed"
+  expect_container "$V312" running
+}
+
+test_update_says_when_nobody_renews_the_certificate() {
+  local repair='get_payram_directories; load_configuration;
+    grep() { local a=(); for x; do a+=("${x/\/etc\/letsencrypt\/renewal/$RECORDS}"); done; command grep "${a[@]}"; };
+    openssl() { :; }; repair_certificate_renewal'
+  new_update_case repair-other-hooks; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com; set_config SSL_MODE letsencrypt
+  mkdir "$CASE_DIR/records"; printf 'authenticator = standalone\npost_hook = systemctl reload postfix\n' > "$CASE_DIR/records/pay.example.com.conf"
+  RECORDS="$CASE_DIR/records" run_setup "$CERT $repair" ""
+  expect_rc 0
+  expect_output "not one this installer can renew"
+  expect_not_called '^certbot'
+
+  new_update_case repair-no-cron; certificate_tools
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/pay.example.com
+  mkdir "$CASE_DIR/records"; printf 'authenticator = standalone\n' > "$CASE_DIR/records/pay.example.com.conf"
+  NO_CRON=1 RECORDS="$CASE_DIR/records" run_setup "$CERT $repair" ""
+  expect_rc 0
+  expect_output "NOT renewed by itself"
+  expect_no_output "renews by itself"
+}
+
+# A renewal and an update at the same time: the update waits for the renewal, and
+# a renewal that comes during the update does not touch PayRam.
+test_update_and_renewal_never_overlap() {
+  new_update_case update-waits; certificate_tools
+  run_setup "$CERT"' install_certificate_script; "$CERTIFICATE_SCRIPT" stop; waited=0
+    sleep() { waited=$((waited + 1)); if [[ "$waited" == 3 ]]; then "$CERTIFICATE_SCRIPT" start; fi; }
+    stop_payram 120; "$CERTIFICATE_SCRIPT" start; echo "waited $waited"' ""
+  expect_rc 0
+  expect_output "waited 3"
+  if [[ -f "$STATE/container/running" ]]; then fail "PayRam runs while the update has it stopped"; else pass; fi
+
+  # The renewal asked just before the update stopped PayRam.
+  new_update_case renewal-loses-the-race; certificate_tools
+  run_setup "$CERT"' install_certificate_script; docker() { command docker "$@"; if [[ "$1" == stop ]]; then : > "$CERTIFICATE_STOPPED"; fi; }; stop_payram 120; "$CERTIFICATE_SCRIPT" start' ""
+  expect_rc 0
+  if [[ -f "$STATE/container/running" ]]; then fail "the renewal started PayRam during the update"; else pass; fi
+
+  new_update_case renewal-during-check; certificate_tools
+  mkdir -p "$STATE/previous"; date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/previous/finished"
+  run_setup "$CERT"' install_certificate_script; "$CERTIFICATE_SCRIPT" stop' ""
+  expect_rc 1
+  expect_not_called '^docker stop'
+
+  # Left behind by a power loss long ago: renewals go on. (Needs GNU date.)
+  if date -u -d 2026-01-01T00:00:00Z +%s >/dev/null 2>&1; then
+    new_update_case renewal-old-leftover; certificate_tools
+    mkdir -p "$STATE/previous"; echo 2026-01-01T00:00:00.123456789Z > "$STATE/previous/finished"
+    run_setup "$CERT"' install_certificate_script; "$CERTIFICATE_SCRIPT" stop' ""
+    expect_rc 0
+    expect_called '^docker stop'
+  fi
+
+  # A renewal that began while PayRam was stopped has port 80 for a moment.
+  new_update_case update-waits-for-port-80; certificate_tools
+  run_setup "$CERT"' RETAINED_PORTS="80:80"; n=0; is_port_free() { n=$((n + 1)); (( n > 3 )); }; wait_for_port_80; echo "asked $n times"' ""
+  expect_output "asked 4 times"
+}
+
+# Which droplets --update converts. The conversion itself: tests/droplet.
+test_only_an_older_droplet_is_converted() {
+  local ask='DROPLET_UNIT="$3/payram.service"; PAYRAM_INFO_DIR="$3/.payraminfo"; if is_older_droplet; then echo older; else echo normal; fi'
+  new_case droplet-older
+  printf 'ExecStart=/usr/bin/docker run --rm \\\n  --name payram-mainnet \\\n' > "$HOME_DIR/payram.service"
+  run_setup "$ask" ""; expect_output older
+  # Moved by hand, its container gone for a moment (an update that was cut off).
+  touch "$HOME_DIR/.payraminfo/config.env"
+  run_setup "$ask" ""; expect_output normal
+  add_container payramapp/payram:3.14.0 "80:80"
+  run_setup "$ask" ""; expect_output normal
+  touch "$HOME_DIR/.payraminfo/.droplet-conversion"
+  run_setup "$ask" ""; expect_output older
+  rm "$HOME_DIR/payram.service"
+  run_setup "$ask" ""; expect_output normal
+}
+
+# PayRam's own client has the last word on the database, before the working
+# container is touched: psql takes certificates PayRam refuses.
+test_update_asks_payrams_own_database_client() {
+  local new_image="payramapp/payram:3.15.0"
+  external_case tls-own-client-refuses verify-full
+  data_folder_ca
+  add_image "$new_image"; add_image_version "$new_image" 3.15.0
+  FAKE_DATABASE_ACCEPTS="require" run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
+  expect_rc 1
+  expect_output "PayRam 3.15.0 cannot connect to your database: failed to connect to \`user=payram database=payram\`: db.example.com:5432: tls error: x509: certificate relies on legacy Common Name"
+  expect_output "Nothing was changed: PayRam keeps running as it was."
+  expect_not_called "^docker (stop|rm|rename|restart)"
+  expect_container_env POSTGRES_SSLMODE verify-full
+  expect_called "^docker run --rm --name payram-database-check --user payram "
+
+  external_case tls-own-client-accepts verify-full
+  data_folder_ca
+  add_image "$new_image"; add_image_version "$new_image" 3.15.0
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE verify-full
+
+  # An older image has no such command, and does not read the CA file.
+  external_case tls-own-client-older-image require
+  run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 0
+  expect_not_called "check-database"
+}
+
+# What psql verified with tls/db-ca.crt, a version before 3.15 would refuse.
+test_older_version_refuses_the_ca_file() {
+  local check='IMAGE_TAG=3.14.0; DB_HOST=db.example.com; DB_PORT=5432; DB_NAME=n; DB_USER=u; DB_PASSWORD=p; get_payram_directories; check_database_with_new_image && rc=0 || rc=$?; echo "RC=$rc"' mode
+  for mode in verify-full verify-ca require; do
+    new_case "tls-older-image-$mode"
+    add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
+    data_folder_ca
+    run_setup "POSTGRES_SSLMODE=$mode; $check" ""
+    if [[ "$mode" == require ]]; then expect_output "RC=0"; else expect_output "RC=1"; expect_output "needs PayRam 3.15.0 or later"; fi
+  done
+  # A publicly trusted certificate: the file is there for 3.15 and not needed now.
+  new_case tls-older-image-public-ca
+  add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
+  data_folder_ca; fake_psql verify-full
+  run_setup "POSTGRES_SSLMODE=verify-full; $check" ""
+  expect_output "RC=0"
+}
+
+# PayRam's own user must be able to read the CA file; root always can, so no
+# connection test made as root shows it.
+test_update_refuses_a_ca_file_payram_cannot_read() {
+  local part
+  for part in file folder; do
+    external_case "tls-ca-private-$part" verify-full
+    data_folder_ca
+    if [[ "$part" == file ]]; then chmod 600 "$HOME_DIR/.payram-core/tls/db-ca.crt"; else chmod 700 "$HOME_DIR/.payram-core/tls"; fi
+    run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+    expect_rc 1
+    expect_output "sudo chmod 755 $HOME_DIR/.payram-core/tls && sudo chmod 644 $HOME_DIR/.payram-core/tls/db-ca.crt"
+    expect_not_called "^docker (stop|rm|rename|restart)"
+  done
+}
+
+# A new install that chose verify-full with psql steps down to verify-ca when the
+# certificate does not name the server the way PayRam needs; a mode that was
+# asked for is never changed.
+test_new_install_steps_down_to_what_payram_accepts() {
+  local check='IMAGE_TAG=3.15.0; DB_HOST=db.example.com; DB_PORT=5432; DB_NAME=payram; DB_USER=payram; DB_PASSWORD=secret; POSTGRES_SSLMODE=verify-full; check_database_with_new_image new-install && rc=0 || rc=$?; echo "RC=$rc MODE=$POSTGRES_SSLMODE"'
+  new_case tls-new-cn-only
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  FAKE_DATABASE_ACCEPTS="verify-ca require" run_setup "$check" ""
+  expect_output "RC=0 MODE=verify-ca"
+  expect_output "checks the certificate, not the name"
+  new_case tls-new-asked-for
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  FAKE_DATABASE_ACCEPTS="verify-ca require" run_setup "INVOKED_POSTGRES_SSLMODE=verify-full; $check" ""
+  expect_output "RC=1 MODE=verify-full"
+}
+
+# A container made by hand can name its own CA file; it is kept, and the
+# server's own PGSSLROOTCERT is never taken for it.
+test_containers_own_ca_setting_is_kept() {
+  external_case tls-own-pgsslrootcert verify-full
+  printf 'PGSSLROOTCERT=/root/payram/rds.pem\n' >> "$STATE/container/env"
+  touch "$HOME_DIR/.payram-core/rds.pem"
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  PGSSLROOTCERT=/etc/ssl/host.pem run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
+  expect_rc 0
+  expect_container_env PGSSLROOTCERT /root/payram/rds.pem
+  expect_config PGSSLROOTCERT /root/payram/rds.pem
+  if grep -q 'PGSSLROOTCERT=/root/payram/rds.pem' "$STATE/database-check-env"; then pass; else fail "the check ran with: $(cat "$STATE/database-check-env")"; fi
+}
+
+# Its CA file in a folder the new container does not get: stop before it is lost.
+test_containers_ca_file_in_another_folder_is_refused() {
+  external_case tls-own-ca-mount verify-full
+  printf 'PGSSLROOTCERT=/certs/rds.pem\n' >> "$STATE/container/env"
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "which the new one would not have. Nothing was changed"
+  expect_not_called "^docker (stop|rm|run|restart)"
+}
+
+# A container without POSTGRES_SSLMODE runs on prefer: asking for require is a
+# change, and is tried first.
+test_new_mode_is_tried_when_the_container_has_none() {
+  external_case tls-preflight-container-without-mode prefer
+  printf 'POSTGRES_HOST=db.example.com\n' > "$STATE/container/env"
+  fake_psql prefer
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "turn on TLS (SSL) at the database first. Nothing was changed."
+  expect_not_called "^docker (stop|rm|run|restart)"
+}
+
+# The SSL wizard recreates the container too: never with a weaker connection, nor
+# with one PayRam cannot use. Its steps stop PayRam, so this comes before them.
+test_ssl_wizard_checks_the_database_first() {
+  local wizard='uname() { echo Linux; }; detect_system_info() { :; }; reconfigure_container() { echo "RECREATED WITH $POSTGRES_SSLMODE"; }; configure_ssl_update_remove() { reconfigure_container; }; configure_ssl_update'
+  external_case tls-wizard-keeps-mode require
+  set_config POSTGRES_SSLMODE prefer
+  run_setup "$wizard" "3\n"
+  expect_output "RECREATED WITH require"
+
+  external_case tls-wizard-refused verify-full
+  data_folder_ca
+  printf 'payramapp/payram:3.15.0' > "$STATE/container/image"
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  FAKE_DATABASE_ACCEPTS="require" run_setup "$wizard" "3\n"
+  expect_rc 1
+  expect_output "cannot connect to your database"
+  expect_no_output "RECREATED"
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

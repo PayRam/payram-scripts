@@ -25,7 +25,11 @@
 # FAKE_PREPARE_EXIT / FAKE_PREPARE_JSON (what prepare-rollback exits with and
 # prints; default 0 and {"ok":true,"changed":true}), FAKE_PREPARE_STOPS (the
 # container is stopped after prepare-rollback, like a failure past its commit),
-# FAKE_CANCEL_EXIT.
+# FAKE_CANCEL_EXIT, FAKE_UNHEALTHY=<image> (a container of that image never
+# answers its health check), FAKE_DUMP_FAIL (pg_dump fails),
+# FAKE_RUN_WRITES=<file> (the new container writes to that file, like a migration).
+#
+# A container renamed to payram-previous lives in previous/ instead of container/.
 set -u
 st="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE is not set}"
 ct="$st/container"
@@ -57,14 +61,23 @@ container_has_rollback_commands() {
 }
 unknown_command() { printf 'Error: unknown command "%s" for "myapp"\n' "$1"; exit 0; }
 
+if [[ "${1:-}" != "rename" && " $* " == *" payram-previous "* ]]; then ct="$st/previous"; fi
+
 case "${1:-}" in
+  rename)
+    [[ -d "$ct" && ! -d "$st/previous" && "$3" == "payram-previous" ]] && { mv "$ct" "$st/previous"; exit 0; }
+    [[ -d "$st/previous" && ! -d "$ct" && "$2" == "payram-previous" ]] && { mv "$st/previous" "$ct"; exit 0; }
+    echo "Error response from daemon: cannot rename $2 to $3" >&2; exit 1 ;;
   inspect)
+    if [[ "$(last_arg "$@")" == payram-next ]]; then echo "Error: No such object: payram-next" >&2; exit 1; fi
     [[ -d "$ct" ]] || { echo "Error: No such object: payram" >&2; exit 1; }
     fmt="$(format_arg "$@")"
     case "$fmt" in
       *Config.Image*) cat "$ct/image"; echo ;;
       *PortBindings*) cat "$ct/ports" 2>/dev/null ;;
       *Config.Env*) cat "$ct/env" 2>/dev/null ;;
+      *State.FinishedAt*) cat "$ct/finished" 2>/dev/null ;;
+      *State.Running*) if [[ -f "$ct/running" ]]; then echo true; else echo false; fi ;;
       "") echo "[{}]" ;;
     esac
     exit 0 ;;
@@ -130,12 +143,21 @@ case "${1:-}" in
       echo "Error response from daemon: removal of container payram is already in progress" >&2
       exit 1
     fi
-    if [[ -f "$ct/running" ]]; then
+    if [[ -f "$ct/running" && " $* " != *" -f "* ]]; then
       echo "Error response from daemon: cannot remove container payram: container is running" >&2
       exit 1
     fi
     rm -rf "$ct"; exit 0 ;;
   run)
+    # `payram check-database` in a throwaway container of the new image: it takes the
+    # modes in FAKE_DATABASE_ACCEPTS (all, when unset).
+    if [[ "$(last_arg "$@")" == check-database ]]; then
+      env | grep -E '^(POSTGRES_SSLMODE|PGSSLROOTCERT)=.' | sort | tr '\n' ' ' > "$st/database-check-env"
+      [[ -z "${FAKE_DATABASE_ACCEPTS+x}" || " $FAKE_DATABASE_ACCEPTS " == *" ${POSTGRES_SSLMODE:-prefer} "* ]] && exit 0
+      # As pgx says it: the reason comes on the lines after the first.
+      printf 'check-database: failed to connect to `user=payram database=payram`:\n\tdb.example.com:5432: tls error: x509: certificate relies on legacy Common Name field, use SANs instead\n' >&2
+      exit 1
+    fi
     if [[ -d "$ct" ]]; then
       echo "docker: Error response from daemon: Conflict. The container name \"/payram\" is already in use." >&2
       exit 125
@@ -160,6 +182,7 @@ case "${1:-}" in
       prev="$a"
     done
     echo "$*" > "$st/lastrun"
+    if [[ -n "${FAKE_RUN_WRITES:-}" ]]; then echo "changed by $ref" > "$FAKE_RUN_WRITES"; fi
     # What the container would get through docker's own environment: the
     # `-e NAME` flags take their value from here, not from the command line.
     : > "$ct/env"
@@ -196,6 +219,22 @@ case "${1:-}" in
         echo '{"ok":true}'
         exit "$rc" ;;
     esac
+    # A psql probe in the container: the case's stand-in psql, with the -e settings.
+    if [[ " $* " == *" sh -c "*psql* ]]; then
+      [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+      probe_env=(); prev_arg=""
+      for a in "$@"; do
+        if [[ "$prev_arg" == "-e" && "$a" == *=* ]]; then probe_env+=("$a"); fi
+        prev_arg="$a"
+      done
+      exec env ${probe_env[@]+"${probe_env[@]}"} psql
+    fi
+    if [[ " $* " == *" sh -c "*pg_dump* ]]; then
+      [[ -z "${FAKE_DUMP_FAIL:-}" ]] || { echo "pg_dump: error: canceling statement due to lock timeout" >&2; exit 1; }
+      echo "the dump"; exit 0
+    fi
+    [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+    if [[ "$(cat "$ct/image")" == "${FAKE_UNHEALTHY:-none}" ]]; then echo "  HTTP/1.1 502 Bad Gateway" >&2; exit 1; fi
     echo "  HTTP/1.1 200 OK" >&2; exit 0 ;;
   *) exit 0 ;;
 esac

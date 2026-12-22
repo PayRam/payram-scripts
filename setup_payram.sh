@@ -504,7 +504,7 @@ install_docker_official_repo() {
     debian)
       # Add Docker's official GPG key
       curl -fsSL "https://download.docker.com/linux/$OS_DISTRO/gpg" | \
-        gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+        gpg --yes --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
       
       # Add repository
       echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/$OS_DISTRO $(lsb_release -cs) stable" | \
@@ -721,7 +721,9 @@ set_configuration_defaults() {
   NETWORK_TYPE="mainnet"
   SERVER="PRODUCTION"
   IMAGE_TAG=""
-  POSTGRES_SSLMODE="prefer"
+  # POSTGRES_SSLMODE is chosen with the database (configure_external_database,
+  # configure_internal_database) or loaded from config.env; it is an optional
+  # container setting, so this run's environment can set it (see below).
   SSL_CERT_PATH=""
   SSL_MODE=""
   DOMAIN_NAME=""
@@ -792,6 +794,7 @@ check_disk_space_requirements() {
       echo
       print_color "blue" "💡 Note: You can increase disk space after installation if needed."
       echo
+      if [[ "${UNATTENDED:-false}" == true ]]; then return 1; fi
       
       while true; do
         print_color "yellow" "Do you want to continue anyway? (y/N): "
@@ -950,6 +953,15 @@ configure_database() {
   print_color "gray" "   • Best for: Testing, development, and small-scale usage"
   echo
   
+  if [[ "$UNATTENDED" == true ]]; then
+    if ! is_loopback_host "${POSTGRES_HOST:-localhost}"; then
+      use_database_from_environment
+    else
+      configure_internal_database
+    fi
+    return
+  fi
+
   while true; do
     read -e -p "Select option (1-2): " choice
     case $choice in
@@ -966,6 +978,26 @@ configure_database() {
         ;;
     esac
   done
+}
+
+# --unattended with POSTGRES_HOST set: the external database named by the environment.
+use_database_from_environment() {
+  local name
+  for name in POSTGRES_DATABASE POSTGRES_USERNAME POSTGRES_PASSWORD; do
+    if [[ -z "${!name:-}" ]]; then
+      log "ERROR" "POSTGRES_HOST is set, so $name must be set too"
+      exit 1
+    fi
+  done
+  DB_HOST="$POSTGRES_HOST"
+  DB_PORT="${POSTGRES_PORT:-5432}"
+  DB_NAME="$POSTGRES_DATABASE"
+  DB_USER="$POSTGRES_USERNAME"
+  DB_PASSWORD="$POSTGRES_PASSWORD"
+  if ! select_database_tls; then
+    log "ERROR" "Cannot connect to the database at $DB_HOST:$DB_PORT: ${DB_TEST_ERROR:-no answer}"
+    exit 1
+  fi
 }
 
 configure_external_database() {
@@ -1003,9 +1035,9 @@ configure_external_database() {
       read -s -p "Database Password: " DB_PASSWORD
       echo
     done
-    
+
     print_color "blue" "🔍 Testing database connection..."
-    if test_postgres_connection; then
+    if select_database_tls; then
       print_color "green" "✅ Database connection successful!"
       print_color "gray" "PayRam will be able to connect to your database"
       break
@@ -1016,11 +1048,346 @@ configure_external_database() {
       print_color "gray" "  • Verify database name exists"
       print_color "gray" "  • Confirm username/password are correct"
       print_color "gray" "  • Check firewall settings (port $DB_PORT)"
+      if [[ -n "${DB_TEST_ERROR:-}" ]]; then
+        print_color "gray" "  • PostgreSQL said: $DB_TEST_ERROR"
+      fi
+      if [[ -n "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        print_color "gray" "  • You set POSTGRES_SSLMODE=$INVOKED_POSTGRES_SSLMODE: the server must accept it (unset it to let the installer choose)"
+      fi
       echo
       read -e -p "Would you like to try again? (y/N): " retry
       [[ ! "$retry" =~ ^[Yy]$ ]] && exit 1
     fi
   done
+}
+
+# --- EXTERNAL DATABASE TLS ---
+# The connection to an external database is encrypted by default (require) and
+# never falls back to plain text. verify-full also checks the server's
+# certificate and host name: against the database's CA certificate when the
+# operator gives one, else against the system's trusted CAs (a public CA).
+# The CA certificate is kept in the data folder, which every update keeps:
+#   $PAYRAM_CORE_DIR/tls/db-ca.crt   (the container reads /root/payram/tls/db-ca.crt)
+# payram-core's connection (sslrootcert), this script's pg_dump and the
+# updater's pg_dump all use it. It is public: root, 0644 (folder 0755).
+DATABASE_CA_REL="tls/db-ca.crt"
+DATABASE_SSLMODES="disable allow prefer require verify-ca verify-full"
+
+database_ca_file() { printf '%s' "$PAYRAM_CORE_DIR/$DATABASE_CA_REL"; }
+
+# True when MODE can send the connection in plain text (disable never
+# encrypts; allow and prefer fall back to plain text when TLS is not offered).
+sslmode_allows_plaintext() {
+  case "${1:-}" in
+    ""|disable|allow|prefer) return 0 ;;
+  esac
+  return 1
+}
+
+# select_database_tls: chooses the TLS mode of a new external database without
+# asking, by connecting with the strongest one first:
+#   - POSTGRES_SSLMODE given to this run (advanced): used as given, never weakened;
+#   - the CA certificate at tls/db-ca.crt in the data folder: verify-full, else
+#     verify-ca (the certificate is signed by that CA but issued to another
+#     name). Both fail closed if the file later goes. A file that does not match
+#     the server at all is an error, never a silent step down to plain text;
+#   - otherwise: require (always encrypted), and prefer only when libpq says the
+#     server offers no TLS at all, with a warning and the way to fix it. Any
+#     other failure (login, network) is reported, not taken as "no TLS".
+# Returns 1 when nothing connects, with POSTGRES_SSLMODE at the first mode tried.
+select_database_tls() {
+  local mode ca
+  ca="$(database_ca_file)"
+  if [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
+    # PayRam would refuse to connect with it (or ignore a link): say so now.
+    print_color "red" "❌ $ca is not a usable CA certificate: it must be one PEM file of its own (not a link)."
+    print_color "gray" "   Replace it with your provider's CA certificate, or remove it."
+    POSTGRES_SSLMODE="${INVOKED_POSTGRES_SSLMODE:-require}"
+    return 1
+  fi
+  if [[ -n "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+    POSTGRES_SSLMODE="$INVOKED_POSTGRES_SSLMODE"
+    test_postgres_connection && { report_database_tls; return 0; }
+    return 1
+  fi
+  if usable_database_ca; then
+    for mode in verify-full verify-ca; do
+      POSTGRES_SSLMODE="$mode"
+      test_postgres_connection && { report_database_tls; return 0; }
+    done
+    # Does the server answer without the file? (libpq checks a CA file even
+    # under prefer, so the probe leaves it out.)
+    POSTGRES_SSLMODE="require"
+    if SKIP_DATABASE_CA=true test_postgres_connection; then
+      print_color "red" "❌ The CA certificate at $ca does not match your database's certificate."
+      print_color "gray" "   Replace it with your provider's CA certificate (PEM), or remove it to connect encrypted without it."
+    fi
+    POSTGRES_SSLMODE="verify-full"
+    return 1
+  fi
+  POSTGRES_SSLMODE="require"
+  test_postgres_connection && { report_database_tls; return 0; }
+  if server_lacks_tls; then
+    POSTGRES_SSLMODE="prefer"
+    test_postgres_connection && { report_database_tls; return 0; }
+  fi
+  POSTGRES_SSLMODE="require"
+  return 1
+}
+
+# True when the data folder holds a CA certificate PayRam can use: a regular
+# file with one name (start-up refuses links), in PEM. Without openssl on this
+# host, the PEM header is checked instead.
+usable_database_ca() {
+  local ca
+  ca="$(database_ca_file)"
+  [[ -f "$ca" && ! -L "$ca" && ! -L "$(dirname "$ca")" ]] || return 1
+  [[ -n "$(find "$ca" -maxdepth 0 -type f -links 1 2>/dev/null)" ]] || return 1
+  if command -v openssl >/dev/null 2>&1; then
+    openssl x509 -in "$ca" -noout >/dev/null 2>&1
+  else
+    grep -q -- '-----BEGIN CERTIFICATE-----' "$ca"
+  fi
+}
+
+# PayRam's own user must be able to read the file; root always can.
+everyone_can_read_database_ca() {
+  local ca
+  ca="$(database_ca_file)"
+  [[ -n "$(find "$ca" -maxdepth 0 -perm -004 2>/dev/null)" && -n "$(find "$(dirname "$ca")" -maxdepth 0 -perm -001 2>/dev/null)" ]]
+}
+
+# One line on what the chosen mode protects, and the next step when it is not
+# the strongest.
+report_database_tls() {
+  case "$POSTGRES_SSLMODE" in
+    verify-full)
+      print_color "green" "🔒 Encrypted, and the server's certificate and name are verified (verify-full)" ;;
+    verify-ca)
+      if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        print_color "yellow" "🔒 Encrypted, and the server's certificate is signed by your CA (verify-ca), but it is not issued to $DB_HOST: connect with the host name on the certificate for full verification"
+      else
+        print_color "green" "🔒 Encrypted, and the server's certificate is verified (verify-ca)"
+      fi ;;
+    require)
+      print_color "green" "🔒 Encrypted, never plain text (require)"
+      print_color "gray" "   To also verify the server, save your provider's CA certificate as $(database_ca_file) and run this installer with --update" ;;
+    *)
+      if [[ -z "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        print_color "yellow" "⚠️  Your database does not offer TLS, so the connection is not encrypted ($POSTGRES_SSLMODE)."
+        print_color "gray" "   Turn on TLS (SSL) at your database, then run this installer with --update and POSTGRES_SSLMODE=require."
+      else
+        print_color "yellow" "⚠️  With POSTGRES_SSLMODE=$POSTGRES_SSLMODE the connection can be unencrypted."
+      fi ;;
+  esac
+}
+
+# --- UPDATER BACKUPS OF AN EXTERNAL DATABASE ---
+# Every updater (v0.2.3 and later) runs pg_dump on this host with its own
+# environment, which it reads from /etc/payram/updater.env (systemd
+# EnvironmentFile, macOS launcher). One PGSSLROOTCERT line there makes an
+# updater of any version check the database the way PayRam does: with the data
+# folder's CA certificate, or for verify-ca/verify-full the system's CAs. This
+# script keeps that one line (marked) in step on every run; a PGSSLROOTCERT the
+# operator wrote there is left alone.
+UPDATER_ENV_FILE="${UPDATER_ENV_FILE:-/etc/payram/updater.env}"
+UPDATER_CA_MARKER="# Database CA for the updater's backups (kept in step by setup_payram.sh)"
+
+# The trust root the host's PostgreSQL tools need for this install, or nothing.
+host_database_ca_root() {
+  local line
+  database_is_bundled && return 0
+  # PayRam has a CA setting of its own: the updater finds that file by itself,
+  # and a line here would point it at another one.
+  [[ -n "${PGSSLROOTCERT:-}" ]] && return 0
+  while IFS= read -r line; do
+    case "$line" in PGSSLROOTCERT=*) printf '%s' "${line#PGSSLROOTCERT=}" ;; esac
+  done < <(host_database_tls_env)
+}
+
+# Restart the updater service so it reads its environment again (only when it runs).
+restart_updater_for_env() {
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet payram-updater 2>/dev/null; then
+    systemctl restart payram-updater
+  elif launchctl print system/com.payram.updater >/dev/null 2>&1; then
+    # Loaded (an updater the operator unloaded stays off). Stops and starts it
+    # in one step, so the old process has let go of its port.
+    launchctl kickstart -k system/com.payram.updater
+  fi
+}
+
+sync_updater_database_ca() {
+  local want current="" managed=false line prev="" tmp
+  [[ -f "$UPDATER_ENV_FILE" ]] || return 0
+  want="$(host_database_ca_root)"
+  if [[ "$want" == *'"'* || "$want" == *'$'* || "$want" == *'`'* || "$want" == *'\'* || "$want" == *$'\n'* ]]; then
+    log "WARN" "The database CA path $want cannot be written to $UPDATER_ENV_FILE; the updater's backups use its default"
+    return 0
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?PGSSLROOTCERT[[:space:]]*= ]]; then
+      if [[ "$prev" == "$UPDATER_CA_MARKER" && "$line" == PGSSLROOTCERT=* ]]; then
+        managed=true
+        current="${line#PGSSLROOTCERT=}"; current="${current%\"}"; current="${current#\"}"
+      else
+        log "INFO" "$UPDATER_ENV_FILE sets its own PGSSLROOTCERT; leaving it as it is"
+        return 0
+      fi
+    fi
+    prev="$line"
+  done < "$UPDATER_ENV_FILE"
+  [[ "$current" == "$want" && ( -n "$want" || "$managed" == false ) ]] && return 0
+  tmp="$(mktemp "$UPDATER_ENV_FILE.XXXXXX")" || return 0
+  awk -v marker="$UPDATER_CA_MARKER" '
+    $0 == marker { skip = 1; next }
+    skip && /^PGSSLROOTCERT=/ { skip = 0; next }
+    { skip = 0; print }' "$UPDATER_ENV_FILE" > "$tmp"
+  # awk ends the last line with a newline, so the added line never joins it.
+  if [[ -n "$want" ]]; then
+    printf '%s\nPGSSLROOTCERT="%s"\n' "$UPDATER_CA_MARKER" "$want" >> "$tmp"
+  fi
+  chmod 0600 "$tmp" && mv -f "$tmp" "$UPDATER_ENV_FILE" || { rm -f "$tmp"; return 0; }
+  if [[ -n "$want" ]]; then
+    log "INFO" "The updater's backups now check the database with $want ($UPDATER_ENV_FILE)"
+  else
+    log "INFO" "Removed the database CA line from $UPDATER_ENV_FILE (no longer needed)"
+  fi
+  restart_updater_for_env || log "WARN" "Restart the PayRam Updater so its backups use the new setting"
+}
+
+# host_database_tls_env: the PGSSLMODE/PGSSLROOTCERT assignments (one per line)
+# for a PostgreSQL client run on this host against the external database: the
+# data folder's CA certificate, else, for verify-ca/verify-full, the system's CA bundle
+# (the same CAs payram-core trusts then; a file path works with every libpq,
+# where "system" needs libpq 16 or newer).
+host_database_tls_env() {
+  local ca bundle mode="${POSTGRES_SSLMODE:-prefer}"
+  printf 'PGSSLMODE=%s\n' "$mode"
+  # Under disable, allow and prefer PayRam never verifies: no trust root then
+  # (libpq would verify against one, and fall back to plain text on a mismatch).
+  sslmode_allows_plaintext "$mode" && return 0
+  ca="$(database_ca_file)"
+  if [[ -f "$ca" && ! -L "$ca" && "${SKIP_DATABASE_CA:-}" != true ]]; then
+    printf 'PGSSLROOTCERT=%s\n' "$ca"
+  elif [[ "$mode" == verify-* ]]; then
+    bundle="$(system_ca_bundle)"
+    [[ -n "$bundle" ]] && printf 'PGSSLROOTCERT=%s\n' "$bundle"
+  fi
+  return 0
+}
+
+# The file of trusted CAs on this host (Debian/Ubuntu/Alpine, RHEL/Fedora,
+# openSUSE, macOS), or SSL_CERT_FILE when it names one.
+system_ca_bundle() {
+  local bundle
+  for bundle in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+      /etc/ssl/ca-bundle.pem /var/lib/ca-certificates/ca-bundle.pem /etc/ssl/cert.pem; do
+    if [[ -n "$bundle" && -f "$bundle" ]]; then printf '%s' "$bundle"; return 0; fi
+  done
+}
+
+# warn_database_tls: one warning, with the one-line fix, when an external
+# database's connection can be unencrypted. The bundled database is reached
+# over the container's loopback only.
+warn_database_tls() {
+  database_is_bundled && return 0
+  sslmode_allows_plaintext "${POSTGRES_SSLMODE:-}" || return 0
+  log "WARN" "The connection to your database ($DB_HOST) can be unencrypted (POSTGRES_SSLMODE=${POSTGRES_SSLMODE:-disable}): passwords and payment data may cross the network in plain text."
+  print_color "yellow" "   To encrypt it (no plain-text fallback), run:"
+  print_color "gray" "   sudo env POSTGRES_SSLMODE=require bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'"
+  print_color "gray" "   For verify-full, first copy your database's CA certificate to $(database_ca_file)"
+}
+
+# database_probe MODE [without-ca]: can PayRam reach its external database
+# with MODE (and the data folder's CA certificate, for a mode that verifies)?
+# Asked inside the running PayRam container when there is one: it reaches the
+# database by definition. psql, so not the last word: see
+# check_database_with_new_image. Else from this host.
+CONTAINER_DATABASE_CA="/root/payram/$DATABASE_CA_REL"
+database_probe() {
+  local mode="$1" skip="${2:-}" ca_args=()
+  if payram_container_running; then
+    # A CA file of the container's own wins in PayRam too.
+    if ! sslmode_allows_plaintext "$mode" && [[ -z "$(detect_container_env_value PGSSLROOTCERT)" ]]; then
+      if [[ "$skip" != without-ca ]] && usable_database_ca; then
+        ca_args=(-e "PGSSLROOTCERT=$CONTAINER_DATABASE_CA")
+      elif [[ "$mode" == verify-* ]]; then
+        ca_args=(-e "PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt")
+      fi
+    fi
+    # shellcheck disable=SC2016
+    # With the login the new container gets, which config.env holds.
+    POSTGRES_PASSWORD="$DB_PASSWORD" docker exec -e "PGSSLMODE=$mode" ${ca_args[@]+"${ca_args[@]}"} \
+      -e "POSTGRES_HOST=$DB_HOST" -e "POSTGRES_PORT=${DB_PORT:-5432}" -e "POSTGRES_USERNAME=$DB_USER" -e "POSTGRES_DATABASE=$DB_NAME" -e POSTGRES_PASSWORD payram sh -c \
+      'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -h "$POSTGRES_HOST" -p "${POSTGRES_PORT:-5432}" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE" -c "\q"' \
+      >/dev/null 2>&1
+    return
+  fi
+  if [[ "$skip" == without-ca ]]; then
+    POSTGRES_SSLMODE="$mode" SKIP_DATABASE_CA=true test_postgres_connection
+  else
+    POSTGRES_SSLMODE="$mode" test_postgres_connection
+  fi
+}
+
+# check_database_tls_before_update: an update must not leave PayRam unable to
+# reach its external database, nor weaken its encryption unasked.
+#   - A mode that verifies or requires TLS in the running container is never
+#     replaced by one that allows plain text, unless POSTGRES_SSLMODE was given
+#     to this run.
+#   - When the TLS settings PayRam will start with differ from the running
+#     container's (a new mode, or a CA file in the data folder), they are tried
+#     first (inside the container when it runs). If they fail where the current
+#     ones work, or the CA file is not usable, the update stops before anything
+#     is changed. If neither works from here, it cannot judge and goes on.
+check_database_tls_before_update() {
+  local wanted current ca
+  database_is_bundled && return 0
+  wanted="${POSTGRES_SSLMODE:-prefer}"
+  current="$(detect_container_env_value POSTGRES_SSLMODE)"
+  ca="$(database_ca_file)"
+  if [[ -n "$current" && -z "${INVOKED_POSTGRES_SSLMODE:-}" ]] \
+      && ! sslmode_allows_plaintext "$current" && sslmode_allows_plaintext "$wanted"; then
+    log "WARN" "config.env says POSTGRES_SSLMODE=$wanted, but PayRam runs with $current; keeping $current (to change it, run this with POSTGRES_SSLMODE set)"
+    POSTGRES_SSLMODE="$current"
+    wanted="$current"
+  fi
+  if [[ "$wanted" == "${current:-prefer}" ]] && { sslmode_allows_plaintext "$wanted" || [[ ! -e "$ca" && ! -L "$ca" ]]; }; then
+    return 0
+  fi
+  if ! sslmode_allows_plaintext "$wanted" && [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
+    log "ERROR" "$ca is not a usable CA certificate (one PEM file of its own, not a link): PayRam would not reach your database with it. Replace it with your provider's CA certificate or remove it, then run this again. Nothing was changed."
+    return 1
+  fi
+  if ! sslmode_allows_plaintext "$wanted" && [[ -e "$ca" ]] && ! everyone_can_read_database_ca; then
+    log "ERROR" "PayRam does not run as root and cannot read $ca. Run this, then try again: sudo chmod 755 $(dirname "$ca") && sudo chmod 644 $ca. Nothing was changed."
+    return 1
+  fi
+  if database_probe "$wanted"; then
+    return 0
+  fi
+  if database_probe "${current:-prefer}" without-ca; then
+    if [[ -e "$ca" ]] && ! sslmode_allows_plaintext "$wanted"; then
+      log "ERROR" "Your database refuses POSTGRES_SSLMODE=$wanted with the CA certificate $ca (it works as it is now). Check that the file is your provider's CA certificate and that $DB_HOST is the name on the server's certificate, or remove the file. Nothing was changed."
+    else
+      log "ERROR" "Your database refuses POSTGRES_SSLMODE=$wanted (it works as it is now, with ${current:-prefer}): turn on TLS (SSL) at the database first. Nothing was changed."
+    fi
+    return 1
+  fi
+  log "WARN" "Could not reach your database to check its TLS settings; PayRam will use POSTGRES_SSLMODE=$wanted"
+  return 0
+}
+
+# The bundled database has no TLS (it is reached over the container's
+# loopback): a mode that requires TLS would stop PayRam from starting.
+check_bundled_database_sslmode() {
+  database_is_bundled || return 0
+  case "${POSTGRES_SSLMODE:-}" in
+    require|verify-ca|verify-full)
+      log "ERROR" "POSTGRES_SSLMODE=$POSTGRES_SSLMODE needs TLS, which the bundled database does not use (it is reached inside the container only). Use it with an external database."
+      return 1 ;;
+  esac
+  return 0
 }
 
 configure_internal_database() {
@@ -1066,6 +1433,9 @@ configure_internal_database() {
   DB_NAME="payram"
   DB_USER="payram"
   DB_PASSWORD="payram123"
+  # Unchanged for the bundled database: prefer, reached over the loopback.
+  POSTGRES_SSLMODE="${INVOKED_POSTGRES_SSLMODE:-prefer}"
+  check_bundled_database_sslmode || exit 1
   
   print_color "green" "✅ Internal database configured successfully"
 }
@@ -1078,6 +1448,11 @@ configure_ssl() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     print_color "yellow" "⚠️  SSL configuration is not supported on macOS — skipping."
     print_color "gray" "   PayRam will run on HTTP (port 80) for local testing."
+    SSL_CERT_PATH=""
+    return 0
+  fi
+  if [[ "$UNATTENDED" == true ]]; then
+    log "INFO" "Starting on HTTP (port 80). Add a certificate later: run this script without options and choose 5"
     SSL_CERT_PATH=""
     return 0
   fi
@@ -1212,8 +1587,8 @@ configure_ssl_letsencrypt() {
     print_color "gray" "  Expires: 90 days (auto-renewal recommended)"
     echo
     
-    # Setup auto-renewal
-    setup_certbot_renewal "$DOMAIN_NAME"
+    # Setup auto-renewal (warns when it cannot; HTTPS works all the same)
+    setup_certbot_renewal "$DOMAIN_NAME" || true
     
   else
     print_color "red" "❌ Failed to generate SSL certificate"
@@ -1420,51 +1795,269 @@ generate_letsencrypt_cert() {
   fi
 }
 
-# Setup automatic renewal
+# --- AUTOMATIC RENEWAL OF THE CERTIFICATE ---
+CERTIFICATE_SCRIPT="/usr/local/sbin/payram-certificate"
+CERTIFICATE_JOB="/etc/cron.d/payram-certbot-renewal"
+CERTIFICATE_JOB_ALPINE="/etc/periodic/daily/payram-certificate"
+CERTIFICATE_STOPPED="/var/lib/payram-certificate.stopped"   # PayRam is off for a renewal
+
+# Fails when nothing will run the job; the script itself can be used by hand then.
 setup_certbot_renewal() {
   local domain="$1"
-
-  log "INFO" "Setting up automatic certificate renewal..."
-
-  # shuf is GNU coreutils (Linux only); fall back to bash built-in $RANDOM on macOS
-  local rand_min rand_hour
-  if command -v shuf >/dev/null 2>&1; then
-    rand_min=$(shuf -i 0-59 -n 1)
-    rand_hour=$(shuf -i 0-23 -n 1)
+  install_certificate_script || return 1
+  if [[ -d /etc/periodic/daily ]]; then
+    # Alpine's cron does not read /etc/cron.d.
+    rm -f "$CERTIFICATE_JOB"
+    printf '#!/bin/sh\nexec %s renew %s\n' "$CERTIFICATE_SCRIPT" "$domain" > "$CERTIFICATE_JOB_ALPINE" || return 1
+    chmod 755 "$CERTIFICATE_JOB_ALPINE"
   else
-    rand_min=$(( RANDOM % 60 ))
-    rand_hour=$(( RANDOM % 24 ))
-  fi
-
-  if [[ "$OS_FAMILY" == "macos" ]]; then
-    # macOS: resolve absolute paths for certbot and docker — cron runs with minimal PATH
-    local certbot_bin docker_bin
-    certbot_bin=$(su - "$ORIGINAL_USER" -c "command -v certbot 2>/dev/null || echo /opt/homebrew/bin/certbot")
-    docker_bin=$(su - "$ORIGINAL_USER" -c "command -v docker 2>/dev/null || echo /usr/local/bin/docker")
-    local cron_line="$rand_min $rand_hour * * * $certbot_bin renew --quiet --deploy-hook \"$docker_bin restart payram 2>/dev/null || true\""
-    ( su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null" || true; echo "$cron_line" ) \
-      | su - "$ORIGINAL_USER" -c "crontab -"
-    log "SUCCESS" "Auto-renewal added to user crontab"
-  else
-    # Linux: write to /etc/cron.d/
-    cat > /etc/cron.d/payram-certbot-renewal << EOF
-# PayRam Let's Encrypt Certificate Renewal
-# Runs once daily at a random time to avoid load spikes
-$rand_min $rand_hour * * * root certbot renew --quiet --deploy-hook "docker restart payram 2>/dev/null || true"
+    mkdir -p "$(dirname "$CERTIFICATE_JOB")"
+    cat > "$CERTIFICATE_JOB" << EOF || return 1
+# PayRam's HTTPS certificate: once a day, renewed only when it is due. At boot,
+# PayRam is started if the power was lost during a renewal.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+@reboot root $CERTIFICATE_SCRIPT start
+$(( RANDOM % 60 )) $(( RANDOM % 24 )) * * * root $CERTIFICATE_SCRIPT renew $domain
 EOF
-    chmod 644 /etc/cron.d/payram-certbot-renewal
+    chmod 644 "$CERTIFICATE_JOB"
+  fi
+  if ! ensure_cron; then
+    log "WARN" "cron does not run on this server, so the certificate for $domain is NOT renewed by itself. Start cron, or run this every month: sudo $CERTIFICATE_SCRIPT renew $domain"
+    return 1
+  fi
+}
+
+# Cloud images of some systems come without cron: the job would never run.
+ensure_cron() {
+  local package=cronie service=crond
+  if cron_runs; then return 0; fi
+  detect_system_info
+  case "$PACKAGE_MANAGER" in
+    apt) package=cron; service=cron ;;
+    pacman) service=cronie ;;
+  esac
+  if ! command -v cron >/dev/null 2>&1 && ! command -v crond >/dev/null 2>&1; then
+    pkg_install "$package" || return 1
+  fi
+  service_enable "$service" || true
+  service_start "$service" || true
+  sleep 2
+  cron_runs
+}
+
+cron_runs() {
+  if command -v pgrep >/dev/null 2>&1; then pgrep -x 'crond?' >/dev/null 2>&1; return; fi
+  command -v cron >/dev/null 2>&1 || command -v crond >/dev/null 2>&1
+}
+
+# A renewal has PayRam stopped just now and starts it again in a moment.
+wait_for_certificate_renewal() {
+  local tries=36
+  [[ -e "$CERTIFICATE_STOPPED" ]] || return 0
+  log "INFO" "Waiting for the renewal of the certificate to finish..."
+  while [[ -e "$CERTIFICATE_STOPPED" ]] && (( tries > 0 )); do sleep 5; tries=$((tries - 1)); done
+  # Stopped or restarted while it still starts, PayRam does not end its database cleanly.
+  wait_until_payram_answers 2 || true
+}
+
+# A renewal that began while PayRam was stopped holds port 80 for a few seconds.
+wait_for_port_80() {
+  local tries=24
+  [[ " ${RETAINED_PORTS:-} " == *" 80:80 "* ]] || return 0
+  while (( tries > 0 )) && ! is_port_free 80; do sleep 5; tries=$((tries - 1)); done
+  return 0
+}
+
+# payram-updater holds this lock while it changes PayRam (so does a renewal), and
+# refuses an update while someone else holds it. Without it, an update that starts
+# by itself and this script would delete each other's way back. Kept (file 9)
+# until it is released or this script ends.
+hold_updater_lock() {
+  local dir tries=36
+  dir="$(sed -n 's/^STATE_DIR=//p' "$UPDATER_ENV_FILE" 2>/dev/null | tail -n 1 | tr -d "\"'")"
+  dir="${dir:-/var/lib/payram-updater}"
+  if [[ ! -d "$dir" ]] || ! command -v flock >/dev/null 2>&1; then return 0; fi
+  exec 9>>"$dir/container.lock"
+  until flock -n 9; do
+    if (( tries == 36 )); then log "INFO" "PayRam is being updated, or its certificate renewed, right now. Waiting until that is done..."; fi
+    tries=$((tries - 1))
+    if (( tries == 0 )); then
+      exec 9>&-
+      log "ERROR" "PayRam is still being updated. Nothing was changed; run this again when that is done (see: payram-updater status)."
+      return 1
+    fi
+    sleep 5
+  done
+}
+release_updater_lock() { exec 9>&-; }
+
+# Every stop for an update or a new configuration goes through here. A renewal
+# that has PayRam stopped just now would start it again in the middle of it,
+# onto files that are being copied.
+stop_payram() {
+  wait_for_certificate_renewal
+  docker stop -t "$1" payram >/dev/null || return 1
+  rm -f "$CERTIFICATE_STOPPED"
+}
+
+# The commands certbot runs around a renewal, and the daily job. Let's Encrypt
+# checks the domain on port 80, which PayRam holds: without them every renewal
+# fails and HTTPS ends after 90 days. PayRam is started again only when this
+# stopped it, so a renewal never starts it in the middle of an update.
+install_certificate_script() {
+  mkdir -p "$(dirname "$CERTIFICATE_SCRIPT")"
+  certificate_script > "$CERTIFICATE_SCRIPT.partial" && chmod 755 "$CERTIFICATE_SCRIPT.partial" \
+    && mv -f "$CERTIFICATE_SCRIPT.partial" "$CERTIFICATE_SCRIPT"
+}
+certificate_script() {
+  cat << 'EOF'
+#!/bin/sh
+# Written by setup_payram.sh. Renews PayRam's Let's Encrypt certificate:
+#   payram-certificate renew DOMAIN [certbot options]
+# certbot runs "stop" and "start" around it, only when a renewal is due.
+stopped=/var/lib/payram-certificate.stopped
+# payram-updater holds this lock while it changes PayRam. A renewal waits for it,
+# then holds it itself until PayRam runs again, so an update that starts meanwhile
+# is refused with nothing changed. It waits rather than gives up: certbot would go
+# on without PayRam stopped, and could take port 80 from the new version.
+updater_lock() {
+  dir="$(sed -n 's/^STATE_DIR=//p' /etc/payram/updater.env 2>/dev/null | tail -n 1 | tr -d "\"'")"
+  dir="${dir:-/var/lib/payram-updater}"
+  if [ ! -d "$dir" ] || ! command -v flock >/dev/null 2>&1; then return 0; fi
+  exec 9>>"$dir/container.lock" || return 0
+  chmod 600 "$dir/container.lock"
+  tries=180
+  until flock -n 9; do
+    tries=$((tries - 1))
+    if [ "$tries" -eq 0 ]; then
+      echo "PayRam is being updated; the certificate is renewed tomorrow" >&2
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# The updater and the installer keep these next to PayRam while they replace it
+# (the second one can be left behind by a power loss: only a fresh one counts).
+being_updated() {
+  docker inspect --type container payram-next >/dev/null 2>&1 && return 0
+  since="$(docker inspect --type container --format '{{.State.FinishedAt}}' payram-previous 2>/dev/null)" || return 1
+  since="$(date -u -d "$since" +%s 2>/dev/null)" || return 0
+  [ $(( $(date -u +%s) - since )) -lt 3600 ]
+}
+case "$1" in
+  stop)
+    updater_lock || exit 1
+    if being_updated; then
+      echo "PayRam is being updated; the certificate is renewed tomorrow" >&2
+      exit 1
+    fi
+    if [ "$(docker inspect --type container --format '{{.State.Running}}' payram 2>/dev/null)" = true ]; then
+      : > "$stopped"
+      # Keeps the lock (file 9) after this ends, until "start" or ten minutes later.
+      ( trap '' HUP INT TERM; n=600; while [ -e "$stopped" ] && [ "$n" -gt 0 ]; do sleep 1; n=$((n - 1)); done ) </dev/null >/dev/null 2>&1 &
+      docker stop -t 60 payram >/dev/null
+    fi ;;
+  start)
+    # Docker may still be starting itself (at boot), port 80 still closing.
+    for wait in 5 5 10 10 30 0; do
+      [ -e "$stopped" ] || exit 0
+      if docker start payram >/dev/null; then rm -f "$stopped"; exit 0; fi
+      sleep "$wait"
+    done
+    exit 1 ;;
+  renew)
+    domain="$2"; shift 2
+    trap : HUP INT TERM   # a lost connection ends certbot, not this: PayRam must run again
+    # The job runs at a random time already; certbot's own wait of up to eight
+    # minutes only keeps every other certbot out.
+    certbot renew --cert-name "$domain" --quiet --no-random-sleep-on-renew --pre-hook "$0 stop" --post-hook "$0 start" "$@"
+    result=$?
+    # Off since an earlier renewal was cut off (and not for one that runs now).
+    pgrep -f 'bin/certbot' >/dev/null 2>&1 || "$0" start
+    # Other certificates on this server, which the job always renewed too.
+    for other in /etc/letsencrypt/renewal/*.conf; do
+      other="$(basename "$other" .conf)"
+      [ $# -gt 0 ] || [ "$other" = "$domain" ] || certbot renew --cert-name "$other" --quiet --no-random-sleep-on-renew || true
+    done
+    exit "$result" ;;
+  *) echo "Usage: payram-certificate renew DOMAIN" >&2; exit 64 ;;
+esac
+EOF
+}
+
+# Ask Let's Encrypt's test service for a renewal, with PayRam running as it will
+# be on the day. (Before, this ran while PayRam was stopped and always passed.)
+check_certificate_renewal() {
+  local domain="$1"
+  release_updater_lock   # the renewal takes it itself
+  log "INFO" "Testing the automatic renewal of the certificate. PayRam pauses for a moment..."
+  if "$CERTIFICATE_SCRIPT" renew "$domain" --dry-run; then
+    if cron_runs; then
+      print_color "green" "✅ The certificate for $domain renews by itself"
+    else
+      print_color "yellow" "The certificate for $domain can be renewed, but not by itself (see the warning above)"
+    fi
+  else
+    log "WARN" "The certificate for $domain could not be renewed in a test. Check that $domain points to this server and that port 80 is open, then run: sudo $CERTIFICATE_SCRIPT renew $domain --dry-run"
+  fi
+  return 0
+}
+
+# --update: an install from before 3.15 has a daily job that can never renew.
+# Replace it, and renew at once when the certificate is about to end or has.
+# Never fails the update.
+repair_certificate_renewal() {
+  local domain record file before scheduled=true repaired=false
+  domain="$(get_current_ssl_domain)"
+  record="/etc/letsencrypt/renewal/$domain.conf"
+  file="/etc/letsencrypt/live/$domain/fullchain.pem"
+  if [[ -z "$domain" || "${SSL_MODE:-}" == custom || "$OS_FAMILY" == macos ]]; then return 0; fi
+
+  # certbot's own record says how the certificate was made. A merchant's own
+  # certificate has none; one made another way, or with hooks of their own, is
+  # theirs to renew.
+  if ! grep -qsE '^authenticator *= *standalone' "$record" || ! command -v certbot >/dev/null 2>&1 \
+     || grep -E '^(pre|post)_hook' "$record" | grep -qv "$CERTIFICATE_SCRIPT"; then
+    if [[ "${SSL_MODE:-}" == letsencrypt ]]; then
+      log "WARN" "The certificate for $domain is not one this installer can renew. Make sure that something else renews it (see: certbot certificates)"
+    fi
+    return 0
+  fi
+  # Installs from before March 2026 did not save this.
+  if [[ -z "${SSL_MODE:-}" ]]; then
+    SSL_MODE=letsencrypt
+    save_configuration || true
   fi
 
-  # Test renewal (dry run)
-  if certbot renew --dry-run --quiet; then
-    print_color "green" "✅ Auto-renewal configured and tested successfully"
-    print_color "gray" "  • Renewal runs once daily automatically"
-    print_color "gray" "  • PayRam will restart after certificate updates"
-    print_color "gray" "  • Check renewal status: certbot certificates"
-  else
-    print_color "yellow" "⚠️  Auto-renewal configured but test failed"
-    print_color "gray" "  • Manual renewal: certbot renew"
+  if [[ "$(cat "$CERTIFICATE_SCRIPT" 2>/dev/null)" != "$(certificate_script)" ]] \
+     || ! grep -qs "renew $domain\$" "$CERTIFICATE_JOB" "$CERTIFICATE_JOB_ALPINE"; then
+    repaired=true
   fi
+  setup_certbot_renewal "$domain" || scheduled=false
+
+  release_updater_lock   # the renewal takes it itself
+  # Never pause a PayRam that is still starting: it may be migrating its database.
+  if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+    log "WARN" "PayRam does not answer yet, so the renewal of the certificate for $domain was not tested"
+    return 0
+  fi
+  if openssl x509 -in "$file" -noout -checkend $((30*24*3600)) >/dev/null 2>&1; then
+    if [[ "$repaired" == true && "$scheduled" == true ]]; then check_certificate_renewal "$domain"; fi
+    return 0
+  fi
+  if pgrep -f 'bin/certbot' >/dev/null 2>&1; then
+    log "INFO" "The certificate for $domain is being renewed by its daily job right now"
+    return 0
+  fi
+  log "INFO" "The certificate for $domain has ended or ends within 30 days. Renewing it now; PayRam pauses for a moment..."
+  before="$(openssl x509 -in "$file" -noout -enddate 2>/dev/null || true)"
+  if ! "$CERTIFICATE_SCRIPT" renew "$domain"; then
+    log "WARN" "The certificate for $domain could not be renewed (${before/notAfter=/it ends }). Check that $domain points to this server and that port 80 is open, then run: sudo $CERTIFICATE_SCRIPT renew $domain"
+  elif [[ "$(openssl x509 -in "$file" -noout -enddate 2>/dev/null || true)" != "$before" ]]; then
+    log "SUCCESS" "The certificate for $domain is renewed$([[ "$scheduled" == false ]] || echo ", and renews by itself from now on")"
+  fi
+  return 0
 }
 
 # Validate SSL certificate
@@ -1526,7 +2119,7 @@ validate_ssl_certificate() {
 # Remove Let's Encrypt certificate and renewal cron for a given domain
 cleanup_letsencrypt_cert() {
   local domain="$1"
-  log "INFO" "Removing Let's Encrypt artifacts for: $domain"
+  log "INFO" "Removing the Let's Encrypt certificate for: $domain"
 
   if command -v certbot >/dev/null 2>&1; then
     if certbot delete --cert-name "$domain" --non-interactive --quiet 2>/dev/null; then
@@ -1537,20 +2130,14 @@ cleanup_letsencrypt_cert() {
   else
     print_color "yellow" "   ⚠️  certbot not found — certificate files not deleted"
   fi
+}
 
-  # Remove renewal cron — match on 'certbot.*restart payram' to avoid removing
-  # unrelated certbot renew entries the user may have for other domains
-  if [[ "$OS_FAMILY" == "macos" ]]; then
-    if su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null" | grep -qE 'certbot.*restart payram'; then
-      su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null | grep -vE 'certbot.*restart payram' | crontab -"
-      print_color "green" "   ✅ Auto-renewal cron removed"
-    fi
-  else
-    if [[ -f /etc/cron.d/payram-certbot-renewal ]]; then
-      rm -f /etc/cron.d/payram-certbot-renewal
-      print_color "green" "   ✅ Auto-renewal cron removed"
-    fi
-  fi
+# The script stays: certbot's record of a kept certificate names it.
+remove_certificate_job() {
+  rm -f "$CERTIFICATE_JOB" "$CERTIFICATE_JOB_ALPINE"
+  # A certificate that is kept is renewed by certbot itself: not with PayRam stopped.
+  sed -i -E "\#^(pre|post)_hook = $CERTIFICATE_SCRIPT #d" /etc/letsencrypt/renewal/*.conf 2>/dev/null || true
+  print_color "green" "   ✅ PayRam's daily renewal job removed"
 }
 
 test_postgres_connection() {
@@ -1558,17 +2145,25 @@ test_postgres_connection() {
   
   # Create temporary .pgpass file for secure authentication
   local pgpass_file=$(mktemp)
-  echo "$DB_HOST:$DB_PORT:$DB_NAME:$DB_USER:$DB_PASSWORD" > "$pgpass_file"
+  # In this file : and \ are written as \: and \\.
+  printf '%s\n' "$DB_HOST" "$DB_PORT" "$DB_NAME" "$DB_USER" "$DB_PASSWORD" | sed 's/[\\:]/\\&/g' | paste -sd : - > "$pgpass_file"
   chmod 600 "$pgpass_file"
   
-  # Test connection
-  if PGPASSFILE="$pgpass_file" psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "\q" &>/dev/null; then
-    rm -f "$pgpass_file"
-    return 0
-  else
-    rm -f "$pgpass_file"
-    return 1
-  fi
+  # Test connection, with the TLS settings PayRam will use. psql's first error
+  # line is kept in DB_TEST_ERROR (it names no password).
+  local tls_env=() line err_file rc=0
+  while IFS= read -r line; do [[ -n "$line" ]] && tls_env+=("$line"); done < <(host_database_tls_env)
+  err_file="$(mktemp)"
+  env LC_ALL=C PGPASSFILE="$pgpass_file" ${tls_env[@]+"${tls_env[@]}"} psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "\q" >/dev/null 2>"$err_file" || rc=$?
+  DB_TEST_ERROR="$(grep -m1 -v '^[[:space:]]*$' "$err_file" 2>/dev/null || true)"
+  rm -f "$pgpass_file" "$err_file"
+  return "$rc"
+}
+
+# True when the last connection test failed only because the server offers no
+# TLS (libpq: "server does not support SSL, but SSL was required").
+server_lacks_tls() {
+  [[ "${DB_TEST_ERROR:-}" == *"does not support SSL"* ]]
 }
 
 # --- DATABASE BACKUP HINT ---
@@ -1580,8 +2175,9 @@ BUNDLED_DB_DUMP_COMMAND="docker exec -u postgres payram pg_dump -d payram"
 
 # True when the database is the PostgreSQL inside the PayRam container.
 database_is_bundled() {
-  [[ "${DB_HOST:-localhost}" == "localhost" || "${DB_HOST:-}" == "127.0.0.1" ]]
+  is_loopback_host "${DB_HOST:-localhost}"
 }
+is_loopback_host() { [[ "$1" == localhost || "$1" == 127.0.0.1 ]]; }
 
 # print_database_backup_hint [OUTPUT_FILE] [stopped]: one hint line. "stopped" is
 # the form for a container that is not running.
@@ -1611,8 +2207,11 @@ print_database_backup_hint() {
 # config.env or in ~/.payraminfo/aes/<key>) gets its key file from this script
 # on the first update, so a v3.14 image is never handed the key.
 INSTALL_KEY_FILE_NAME="install.key"
-# --yes: answer the optional questions with their default (yes).
+# --yes: answer the optional questions with their default (yes), and take the
+# target version in an update without asking.
 ASSUME_YES=false
+# --unattended: install without questions (implies --yes).
+UNATTENDED=false
 INSTALL_KEY_MARKER_NAME=".install-key-in-file"
 
 # True once the container has stored the install key itself.
@@ -1751,13 +2350,20 @@ image_predates_key_file() {
 # Every version gate in this script compares against this one value, and
 # payram-updater uses the same one.
 SECURITY_RELEASE_VERSION="3.14.0"
+# The first version whose `payram check-database` tests its own connection.
+DATABASE_CHECK_VERSION="3.15.0"
 
 # True when the x.y.z version is older than SECURITY_RELEASE_VERSION.
 version_predates_security_release() {
+  version_is_below "$1" "$SECURITY_RELEASE_VERSION"
+}
+
+# version_is_below VERSION OTHER: both x.y.z.
+version_is_below() {
   local -a have want
   local i
   IFS=. read -r -a have <<< "$1"
-  IFS=. read -r -a want <<< "$SECURITY_RELEASE_VERSION"
+  IFS=. read -r -a want <<< "$2"
   for i in 0 1 2; do
     (( 10#${have[i]:-0} < 10#${want[i]:-0} )) && return 0
     (( 10#${have[i]:-0} > 10#${want[i]:-0} )) && return 1
@@ -1964,6 +2570,12 @@ offer_old_key_file_removal() {
 
 # Install key generation for hot wallet encryption
 generate_aes_key() {
+  AES_KEY="$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")"
+  if [[ -n "$AES_KEY" ]]; then
+    log "INFO" "Using the install key that is already in $PAYRAM_CORE_DIR/keys"
+    return 0
+  fi
+
   echo
   print_color "bold" "🔐 Hot Wallet Encryption Setup"
   print_color "yellow" "PayRam follows a 'minimal key storage' security philosophy:"
@@ -1985,7 +2597,9 @@ generate_aes_key() {
   print_color "red" "  • Regular withdrawal of excess funds to cold wallet"
   echo
   
-  read -e -p "Press [Enter] to generate AES-256 encryption key for hot wallet..."
+  if [[ "$UNATTENDED" != true ]]; then
+    read -e -p "Press [Enter] to generate AES-256 encryption key for hot wallet..."
+  fi
   
   print_color "cyan" "🔮 Generating your encryption key..."
   print_color "yellow" "⚡ Using OpenSSL's cryptographic random number generator..."
@@ -2045,12 +2659,18 @@ generate_aes_key() {
 #                                         0.0.0.0 restores the pre-v3.14 behaviour)
 #   PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS  allow webhooks to private addresses
 #   PAYRAM_GEO_LOOKUP_URL                 IP lookup service
+#   POSTGRES_SSLMODE                      TLS of the database connection (a new
+#                                         external database: require; bundled: prefer)
+#   PGSSLROOTCERT                         CA file inside the container, for a container
+#                                         made by hand (tls/db-ca.crt needs no setting)
 # Where a value comes from, first match wins: the environment of this run
 # (use `sudo env NAME=value ./setup_payram.sh ...`: plain sudo drops it),
 # config.env (saved by every run, so updates and the SSL wizard keep it), the
 # existing container (e.g. after a dashboard update). Values go to docker by
 # name, never on the command line: a lookup URL can carry a token.
-PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN)
+PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN POSTGRES_SSLMODE PGSSLROOTCERT)
+# The server's own PGSSLROOTCERT is a path on the server, not in the container.
+unset PGSSLROOTCERT
 # The environment this script was started with: load_configuration sources
 # config.env afterwards, which would otherwise overwrite it.
 for _name in "${PASSTHROUGH_ENV_VARS[@]}"; do
@@ -2061,13 +2681,13 @@ unset _name
 # Echo the value of NAME from the existing container's environment (nothing
 # when there is no container or it has no such variable).
 detect_container_env_value() {
-  local name="$1" line
-  payram_container_exists || return 0
+  local name="$1" container="${2:-payram}" line
+  payram_container_exists "$container" || return 0
   while IFS= read -r line; do
     case "$line" in
       "$name="*) printf '%s' "${line#*=}"; return 0 ;;
     esac
-  done < <(docker inspect --type container payram --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null)
+  done < <(docker inspect --type container "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null)
   return 0
 }
 
@@ -2087,6 +2707,10 @@ is_valid_passthrough_value() {
       pattern='^[][A-Za-z0-9.,:/_*-]+$' ;;
     PAYRAM_GEO_LOOKUP_URL)
       pattern='^https?://[][A-Za-z0-9._~:/?#@%&=+,;{}-]+$' ;;
+    POSTGRES_SSLMODE)
+      pattern="^(${DATABASE_SSLMODES// /|})$" ;;
+    PGSSLROOTCERT)
+      pattern='^(system|/[A-Za-z0-9._/-]+)$' ;;
     *)
       return 1 ;;
   esac
@@ -2121,7 +2745,11 @@ resolve_passthrough_env() {
     fi
     value="${!name:-}"
     if ! is_valid_passthrough_value "$name" "$value"; then
-      log "ERROR" "$name has a value this installer does not accept (allowed: letters, digits and . : _ - and, for the URL, the usual URL characters; no quotes, spaces or \$)"
+      if [[ "$name" == POSTGRES_SSLMODE ]]; then
+        log "ERROR" "POSTGRES_SSLMODE must be one of: $DATABASE_SSLMODES"
+      else
+        log "ERROR" "$name has a value this installer does not accept (allowed: letters, digits and . : _ - and, for the URL, the usual URL characters; no quotes, spaces or \$)"
+      fi
       return 1
     fi
   done
@@ -2129,6 +2757,11 @@ resolve_passthrough_env() {
 }
 
 # Configuration file management
+# VALUE as it stands between double quotes in config.env, which every run reads
+# as shell code: a database password may hold any of these characters, and a
+# value read from a container must never become a command.
+config_value() { printf '%s' "$1" | sed 's/[\\"$`]/\\&/g'; }
+
 save_configuration() {
   local config_file="$PAYRAM_INFO_DIR/config.env"
   
@@ -2148,54 +2781,57 @@ save_configuration() {
     saved_install_key="${AES_KEY:-}"
   fi
   umask 077
-  cat > "$config_file" << EOL
+  cat > "$config_file.partial" << EOL || return 1
 # PayRam Configuration - Generated $(date)
 # Do not edit manually unless you know what you are doing
 
 # Container Configuration
-IMAGE_TAG="${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
-NETWORK_TYPE="${NETWORK_TYPE:-mainnet}"
-SERVER="${SERVER:-PRODUCTION}"
+IMAGE_TAG="$(config_value "${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}")"
+NETWORK_TYPE="$(config_value "${NETWORK_TYPE:-mainnet}")"
+SERVER="$(config_value "${SERVER:-PRODUCTION}")"
 # Install key: kept here only until it is saved in
 # $PAYRAM_CORE_DIR/keys/install.key (the keys folder; back it up).
-AES_KEY="$saved_install_key"
+AES_KEY="$(config_value "$saved_install_key")"
 
 # Optional container settings (empty = PayRam default)
-PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS="${PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS:-}"
-PAYRAM_GEO_LOOKUP_URL="${PAYRAM_GEO_LOOKUP_URL:-}"
-PAYRAM_API_LISTEN="${PAYRAM_API_LISTEN:-}"
+PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS="$(config_value "${PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS:-}")"
+PAYRAM_GEO_LOOKUP_URL="$(config_value "${PAYRAM_GEO_LOOKUP_URL:-}")"
+PAYRAM_API_LISTEN="$(config_value "${PAYRAM_API_LISTEN:-}")"
 
 # Published host ports retained across updates (space-separated
 # host:container[/proto] tokens). Set from the install-time port mapping;
 # extra ports detected on an existing container are preserved here forever.
 # Empty means publish no ports (the container only ever published the
 # database port).
-RETAINED_PORTS="${RETAINED_PORTS-${PRIMARY_PORT_MAPPING:-80:80}}"
+RETAINED_PORTS="$(config_value "${RETAINED_PORTS-${PRIMARY_PORT_MAPPING:-80:80}}")"
 
 # Database Configuration
-DB_HOST="${DB_HOST:-localhost}"
-DB_PORT="${DB_PORT:-5432}"
-DB_NAME="${DB_NAME:-payram}"
-DB_USER="${DB_USER:-payram}"
-DB_PASSWORD="${DB_PASSWORD:-}"
-POSTGRES_SSLMODE="${POSTGRES_SSLMODE:-prefer}"
+DB_HOST="$(config_value "${DB_HOST:-localhost}")"
+DB_PORT="$(config_value "${DB_PORT:-5432}")"
+DB_NAME="$(config_value "${DB_NAME:-payram}")"
+DB_USER="$(config_value "${DB_USER:-payram}")"
+DB_PASSWORD="$(config_value "${DB_PASSWORD:-}")"
+POSTGRES_SSLMODE="$(config_value "${POSTGRES_SSLMODE:-prefer}")"
+PGSSLROOTCERT="$(config_value "${PGSSLROOTCERT:-}")"
 
 # SSL Configuration
-SSL_CERT_PATH="${SSL_CERT_PATH:-}"
-SSL_MODE="${SSL_MODE:-}"
+SSL_CERT_PATH="$(config_value "${SSL_CERT_PATH:-}")"
+SSL_MODE="$(config_value "${SSL_MODE:-}")"
 
 # System Information
-OS_FAMILY="$OS_FAMILY"
-OS_DISTRO="$OS_DISTRO"
-ORIGINAL_USER="$ORIGINAL_USER"
-PAYRAM_HOME="$PAYRAM_HOME"
+OS_FAMILY="$(config_value "$OS_FAMILY")"
+OS_DISTRO="$(config_value "$OS_DISTRO")"
+ORIGINAL_USER="$(config_value "$ORIGINAL_USER")"
+PAYRAM_HOME="$(config_value "$PAYRAM_HOME")"
 EOL
   
   # Set proper ownership and permissions
-  chmod 600 "$config_file"
+  chmod 600 "$config_file.partial"
   if [[ "$ORIGINAL_USER" != "root" ]]; then
-    chown "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" "$config_file"
+    chown "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" "$config_file.partial"
   fi
+  # In one step, so a power loss never leaves half a file.
+  mv -f "$config_file.partial" "$config_file" || return 1
   
   log "SUCCESS" "Configuration saved with secure permissions (600)"
 }
@@ -2222,6 +2858,9 @@ load_configuration() {
   
   resolve_install_key
   resolve_passthrough_env || return 1
+  # A config.env (and container) with no saved mode keeps what this script
+  # always passed before 3.15.
+  POSTGRES_SSLMODE="${POSTGRES_SSLMODE:-prefer}"
 
   log "SUCCESS" "Configuration loaded successfully"
   return 0
@@ -2414,7 +3053,15 @@ configure_port_mapping() {
   echo
 
   while true; do
-    read -e -p "Host port [80]: " host_port
+    if [[ "$UNATTENDED" == true ]]; then
+      host_port=80
+      if ! is_port_free 80; then
+        log "ERROR" "Port 80 is already in use by another service"
+        exit 1
+      fi
+    else
+      read -e -p "Host port [80]: " host_port
+    fi
     host_port="${host_port:-80}"
     if [[ ! "$host_port" =~ ^[0-9]+$ ]] || (( host_port < 1 || host_port > 65535 )); then
       print_color "red" "Invalid port. Enter a number between 1 and 65535."
@@ -2438,17 +3085,18 @@ configure_port_mapping() {
 # stripped so the tokens dedupe cleanly against the install-time mapping.
 # Silent (no output) when no container exists.
 detect_container_published_ports() {
-  payram_container_exists || return 0
-  docker inspect --type container payram --format \
+  local container="${1:-payram}"
+  payram_container_exists "$container" || return 0
+  docker inspect --type container "$container" --format \
     '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostPort}}{{if and .HostIp (ne .HostIp "0.0.0.0")}}{{.HostIp}}:{{end}}{{.HostPort}}:{{$p}}{{println}}{{end}}{{end}}{{end}}' \
     2>/dev/null \
     | sed 's#/tcp$##' \
     | sort -u
 }
 
-# True when a container named payram exists, running or stopped.
+# True when the container (default: payram) exists, running or stopped.
 payram_container_exists() {
-  docker inspect --type container payram >/dev/null 2>&1
+  docker inspect --type container "${1:-payram}" >/dev/null 2>&1
 }
 
 # Echo the image reference the existing `payram` container (running or
@@ -2640,6 +3288,18 @@ run_payram_container() {
   # The install key is in keys/install.key, which the container reads.
   persist_install_key || return 1
 
+  # Redis runs as its own user and must be able to enter /var/log. Made under a
+  # strict umask it is closed to it, and v3.14 then never starts. PayRam's own user
+  # can write in log/, so a link of its making there is not followed; one that
+  # root or the person who installed PayRam made is.
+  local logs="$PAYRAM_CORE_DIR/log/supervisord"
+  if [[ "$OS_FAMILY" != macos && -L "$logs" && -n "$(find "$logs" -maxdepth 0 ! -user root ! -user "$ORIGINAL_USER")" ]]; then
+    log "WARN" "Removing the link $logs; PayRam's logs go to a folder there"
+    rm -f "$logs"
+  fi
+  mkdir -p "$logs"
+  [[ -L "$logs" ]] || chmod a+x "$logs"
+
   # Secrets and optional settings go to docker by name (-e NAME), with the
   # value in docker's environment, so they never appear in `ps` (the database
   # password of an external database is one of them). AES_KEY is
@@ -2664,6 +3324,7 @@ run_payram_container() {
       if [[ -n "${!name:-}" ]]; then export "$name"; fi
     done
     if install_key_env_needed; then export AES_KEY; fi
+    wait_for_port_80
     # The bundled database's login password is made inside the container (the
     # keys folder's db.password) and core reads that first. POSTGRES_PASSWORD is
     # still passed: core falls back to it when the keys folder cannot be made
@@ -2677,7 +3338,6 @@ run_payram_container() {
       ${env_args[@]+"${env_args[@]}"} \
       -e BLOCKCHAIN_NETWORK_TYPE="$NETWORK_TYPE" \
       -e SERVER="$SERVER" \
-      -e POSTGRES_SSLMODE="$POSTGRES_SSLMODE" \
       -e POSTGRES_HOST="$DB_HOST" \
       -e POSTGRES_PORT="$DB_PORT" \
       -e POSTGRES_DATABASE="$DB_NAME" \
@@ -2725,11 +3385,17 @@ deploy_payram_container() {
     docker rm -v payram &>/dev/null || true
   fi
   
-  # Clean up old images
-  log "INFO" "Cleaning up old PayRam images..."
-  remove_payram_images
-
   if ! pull_payram_image; then
+    return 1
+  fi
+
+  # After the download, so it reuses the layers of an image that is already here.
+  log "INFO" "Cleaning up old PayRam images..."
+  remove_payram_images "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+
+  # Before the folders below: with them, the next run takes this for a finished install.
+  if ! check_database_with_new_image new-install; then
+    rmdir "$PAYRAM_CORE_DIR/log" 2>/dev/null || true
     return 1
   fi
 
@@ -2746,6 +3412,9 @@ deploy_payram_container() {
       -exec chown -h "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" {} +
   fi
 
+  # Before the start: if that fails, --update goes on from here.
+  save_configuration || return 1
+
   log "INFO" "Starting PayRam container..."
   # The running check below reports a container that did not start.
   run_payram_container || true
@@ -2754,9 +3423,6 @@ deploy_payram_container() {
   sleep 5
   if docker ps --filter name=payram --filter status=running --format '{{.Names}}' | grep -wq '^payram$'; then
     log "SUCCESS" "PayRam container deployed successfully!"
-    
-    # Save configuration after successful deployment
-    save_configuration
     
     # Perform health check
     if perform_health_check; then
@@ -2771,6 +3437,38 @@ deploy_payram_container() {
     log "INFO" "Check logs with: docker logs payram"
     return 1
   fi
+}
+
+# True when PayRam answers on its health endpoint. Asked from INSIDE the container,
+# so we don't care what host port was published or whether it's behind a custom
+# mapping. nginx serves on 443 (HTTPS) when SSL_CERT_PATH is set, and only on 80
+# (HTTP) when it is empty or its certificate files are gone: both count. The image
+# ships wget (not curl); -S prints the status line on stderr, which we match for
+# "HTTP/... 200". payram_answers CONTAINER https: only HTTPS counts.
+payram_answers() {
+  local container="${1:-payram}" scheme schemes="http"
+  if [[ -n "${SSL_CERT_PATH:-}" ]]; then schemes="${2:-https http}"; fi
+  for scheme in $schemes; do
+    if docker exec "$container" wget -q -O /dev/null -S --no-check-certificate "$scheme://localhost/api/v1/health" 2>&1 | grep -q "HTTP/.* 200"; then return 0; fi
+  done
+  return 1
+}
+
+# wait_until_payram_answers MINUTES [CONTAINER]: the patient check behind the decision to keep
+# a new version or go back. A large database can migrate for minutes, and a line
+# with "error" in the log proves nothing, so only the health endpoint counts. A
+# container that keeps crashing is given up early: PayRam is offline meanwhile.
+wait_until_payram_answers() {
+  local tries=$(( $1 * 12 )) container="${2:-payram}" restarts_before restarts
+  restarts_before="$(docker inspect --format '{{.RestartCount}}' "$container" 2>/dev/null || true)"
+  while (( tries > 0 )); do
+    if payram_answers "$container"; then return 0; fi
+    restarts="$(docker inspect --format '{{.RestartCount}}' "$container" 2>/dev/null || true)"
+    if (( ${restarts:-0} - ${restarts_before:-0} >= 5 )); then return 1; fi
+    sleep "${HEALTH_POLL_SECONDS:-5}"
+    tries=$((tries - 1))
+  done
+  return 1
 }
 
 # Health check function
@@ -2798,21 +3496,7 @@ perform_health_check() {
     if echo "$logs" | grep -qi "server.*start\|ready\|listening\|started\|running"; then
       print_color "green" "   ✅ Application startup detected in logs"
 
-      # Authoritative check: hit the backend health endpoint from INSIDE
-      # the container, so we don't care what host port was published or
-      # whether it's behind a custom mapping. nginx serves on 80 (HTTP)
-      # and 443 (HTTPS) internally; the scheme is decided by SSL_CERT_PATH
-      # (set for certbot/custom certs, empty for external/no-SSL). The
-      # image ships wget (not curl); -S prints the status line on stderr,
-      # which we match for "HTTP/... 200".
-      local health_url="http://localhost/api/v1/health"
-      local ssl_opt=""
-      if [[ -n "${SSL_CERT_PATH:-}" ]]; then
-        health_url="https://localhost/api/v1/health"
-        ssl_opt="--no-check-certificate"
-      fi
-      # shellcheck disable=SC2086
-      if docker exec payram wget -q -O /dev/null -S $ssl_opt "$health_url" 2>&1 | grep -q "HTTP/.* 200"; then
+      if payram_answers; then
         print_color "green" "   ✅ Health endpoint /api/v1/health returned 200 OK"
         print_color "green" "   🎉 Health check passed - PayRam is healthy!"
         echo
@@ -2946,7 +3630,7 @@ validate_upgrade_readiness() {
     print_color "blue" "╚════════════════════════════════════════════════════════════╝"
     echo
     print_color "yellow" "⚠️  Some non-critical issues were found. Continue? (y/N): "
-    read -r continue_choice
+    if [[ "$UNATTENDED" == true ]]; then continue_choice=y; else read -r continue_choice; fi
     if [[ "$continue_choice" =~ ^[Yy]$ ]]; then
       return 0
     else
@@ -2964,18 +3648,427 @@ validate_upgrade_readiness() {
   fi
 }
 
+# --- BACKUP AND WAY BACK FOR A VERSION UPDATE ---
+# One update, in this order: download the new image, stop PayRam, copy its data
+# folder, set the old container aside (never delete it), start the new one, wait
+# until it answers. Until it answers, every way out of the script (a failed step, a
+# full disk, Ctrl-C, a lost SSH session) goes through undo_unfinished_update, which
+# puts the version that ran before back with the data it had. Once PayRam answers
+# on the new version the data is never put back: it may have sent payouts by then.
+#
+# The database is copied as files while it is stopped, not exported with pg_dump:
+# a locked table or a large database cannot hold that up, and there is no time
+# limit to run into.
+PREVIOUS_CONTAINER="payram-previous"
+PUTTING_BACK_MARKER=".putting-data-back"   # in PAYRAM_INFO_DIR while undo_unfinished_update moves the data
+UPDATE_BACKUP_DIR=""        # this update's backup folder
+UNFINISHED_UPDATE=""        # "" | stopped | replaced: what undo has to put back
+DATABASE_BACKED_UP=false    # --database-backed-up
+HEALTH_WAIT_MINUTES=10
+
+# True when the backup is a copy of the stopped database's files. On macOS the
+# database is in a Docker volume, so there is nothing to copy on the host.
+database_files_on_host() {
+  database_is_bundled && [[ "$OS_FAMILY" != "macos" && -f "$PAYRAM_CORE_DIR/db/postgres/PG_VERSION" ]]
+}
+
+# Kilobytes the backup needs: the data folder without its logs.
+data_folder_kb() {
+  local all logs
+  all="$(du -skL "$PAYRAM_CORE_DIR" | cut -f1)"
+  logs="$(du -skL "$PAYRAM_CORE_DIR/log" 2>/dev/null | cut -f1)"
+  echo $(( all - ${logs:-0} ))
+}
+
+# Make the backup folder and check the copy fits, before anything is stopped.
+prepare_update_backup() {
+  local need_kb free_kb
+  UPDATE_BACKUP_DIR="$PAYRAM_HOME/.payram-backups/$(date +%Y%m%d-%H%M%S)"
+  (umask 077; mkdir -p "$UPDATE_BACKUP_DIR") || return 1
+  cp -p "$PAYRAM_INFO_DIR/config.env" "$UPDATE_BACKUP_DIR/config.env" || return 1
+  database_files_on_host || return 0
+
+  need_kb="$(data_folder_kb)"
+  free_kb="$(df -Pk "$UPDATE_BACKUP_DIR" | awk 'NR==2 {print $4}')"
+  log "INFO" "Backup size: $(( need_kb / 1024 )) MB. Free space: $(( free_kb / 1024 )) MB."
+  # 2 GB stay free for the new version to start in.
+  if (( free_kb < need_kb + 2 * 1024 * 1024 )); then
+    log "ERROR" "Not enough free space for a backup: $(( (need_kb + 2 * 1024 * 1024 - free_kb) / 1024 )) MB more is needed. Nothing was changed. Free that space, then run this again."
+    rm -rf "$UPDATE_BACKUP_DIR"
+    return 1
+  fi
+}
+
+# Export an external database while PayRam keeps running.
+export_external_database() {
+  if [[ "$DATABASE_BACKED_UP" == true ]]; then
+    log "INFO" "Using your own database backup (--database-backed-up)"
+    return 0
+  fi
+  log "INFO" "Your database is hosted separately ($DB_HOST). Backing it up while PayRam keeps running; a large one takes a while..."
+  # shellcheck disable=SC2016
+  # The TLS settings payram-core uses: for require and the verify modes, the
+  # data folder's CA certificate, else for verify-ca/verify-full the system's
+  # CAs (the image's bundle file: libpq allows "system" with verify-full only).
+  if (umask 077; docker exec payram sh -c 'ca="${PAYRAM_DATA_DIR:-/root/payram}/tls/db-ca.crt"; case "${POSTGRES_SSLMODE:-prefer}" in require|verify-*) if [ -z "${PGSSLROOTCERT:-}" ] && [ -f "$ca" ] && [ ! -L "$ca" ]; then export PGSSLROOTCERT="$ca"; elif [ -z "${PGSSLROOTCERT:-}" ]; then case "${POSTGRES_SSLMODE:-}" in verify-*) export PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt ;; esac; fi ;; esac; PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE="${POSTGRES_SSLMODE:-prefer}" exec pg_dump -Fc --lock-wait-timeout=60s -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USERNAME" -d "$POSTGRES_DATABASE"' \
+      > "$UPDATE_BACKUP_DIR/database.dump" 2> "$UPDATE_BACKUP_DIR/database.log"); then
+    log "SUCCESS" "Database backup: $UPDATE_BACKUP_DIR/database.dump"
+    return 0
+  fi
+  tail -n 3 "$UPDATE_BACKUP_DIR/database.log" | sed 's/^/   /'
+  rm -rf "$UPDATE_BACKUP_DIR"
+  log "ERROR" "Your database could not be backed up from here. Nothing was changed and PayRam keeps running. Make a backup or snapshot at your database host, then run:"
+  print_color "gray" "  $(build_remote_command sudo --update --tag="$IMAGE_TAG" --yes --database-backed-up)"
+  return 1
+}
+
+# Copy the stopped PayRam's data folder, without its logs. Links are followed (-L):
+# a database kept on another disk through a link must be in the backup itself.
+copy_data_folder() {
+  local item
+  mkdir -p "$UPDATE_BACKUP_DIR/data" || return 1
+  for item in "$PAYRAM_CORE_DIR"/* "$PAYRAM_CORE_DIR"/.[!.]*; do
+    [[ -e "$item" && "$item" != "$PAYRAM_CORE_DIR/log" ]] || continue
+    cp -aL "$item" "$UPDATE_BACKUP_DIR/data/" || return 1
+  done
+}
+
+disk_of() { df -Pk "$1" | awk 'NR==2 {print $1}'; }
+
+# put_folder_back FOLDER: the backup's copy of it in the data folder again. What
+# the failed version left is kept next to the backup.
+put_folder_back() {
+  local copy="$UPDATE_BACKUP_DIR/data/$1" folder="${PAYRAM_CORE_DIR:?}/${1:?}" left="$UPDATE_BACKUP_DIR/data-of-failed-version/$1"
+  mkdir -p "$(dirname "$left")"
+  if [[ -d "$folder" ]] && { mountpoint -q "$folder" 2>/dev/null || [[ "$(disk_of "$folder")" != "$(disk_of "$UPDATE_BACKUP_DIR")" ]]; }; then
+    # On a disk of its own a folder cannot be moved, only emptied and filled. The
+    # backup is whole; without room for what the failed version left, that goes.
+    # ("/.": the folder can be a link to that disk.)
+    if (( $(df -Pk "$UPDATE_BACKUP_DIR" | awk 'NR==2 {print $4}') > $(du -sk "$folder/." | cut -f1) + 1024 * 1024 )); then
+      { mkdir -p "$left" && cp -a "$folder/." "$left/"; } || log "WARN" "What the failed version wrote could not be kept"
+    fi
+    find "$folder/" -mindepth 1 -delete && cp -a "$copy/." "$folder/"
+  else
+    # Moved, not copied: it needs no space and is done at once.
+    mv "$folder" "$left" && mv "$copy" "$folder"
+  fi   # no bare "return" above: in an EXIT trap it gives the status from before the trap
+}
+
+# Runs on every exit. Puts back the version that ran before an update that did
+# not finish; does nothing otherwise.
+undo_unfinished_update() {
+  local stage="$UNFINISHED_UPDATE" folder
+  [[ -n "$stage" ]] || return 0
+  UNFINISHED_UPDATE=""
+  set +e
+  trap '' INT TERM HUP
+  log "WARN" "The update did not finish. Going back to the version that ran before..."
+
+  if [[ "$stage" == "stopped" ]]; then
+    # Only a copy was being made: PayRam's own data was not touched.
+    rm -rf "$UPDATE_BACKUP_DIR"
+  else
+    docker logs --tail 200 payram > "$UPDATE_BACKUP_DIR/failed-version.log" 2>&1
+    if docker inspect "$PREVIOUS_CONTAINER" >/dev/null 2>&1; then
+      docker stop -t 60 payram >/dev/null 2>&1
+      # From here until the end the data is in two places: no later run may start on it.
+      if ! echo "$UPDATE_BACKUP_DIR" > "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"; then
+        log "ERROR" "The disk is full, so the data from before the update was not put back and PayRam was not started. Nothing is lost: it is in $UPDATE_BACKUP_DIR/data. Please contact PayRam support."
+        return
+      fi
+      sync
+      docker rm -f payram >/dev/null 2>&1
+      for folder in db/postgres keys; do
+        [[ -e "$UPDATE_BACKUP_DIR/data/$folder" ]] || continue
+        if ! put_folder_back "$folder"; then
+          log "ERROR" "The data from before the update could not be put back (is the disk full?), so PayRam was not started. Nothing is lost: it is in $UPDATE_BACKUP_DIR/data. Please contact PayRam support."
+          return
+        fi
+      done
+      sync; rm -f "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"
+      docker rename "$PREVIOUS_CONTAINER" payram >/dev/null
+    fi
+    cp -p "$UPDATE_BACKUP_DIR/config.env" "$PAYRAM_INFO_DIR/config.env"
+  fi
+
+  wait_for_port_80
+  docker start payram >/dev/null
+  if wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+    log "SUCCESS" "PayRam is running again on the version it had before, with its data. It was not updated."
+  else
+    log "ERROR" "PayRam did not start again. Its data is safe in $PAYRAM_CORE_DIR. See: docker logs payram"
+  fi
+  if [[ -f "$UPDATE_BACKUP_DIR/failed-version.log" ]]; then
+    log "INFO" "What the new version reported: $UPDATE_BACKUP_DIR/failed-version.log (send this file to PayRam support)"
+  fi
+}
+
+# A lost SSH session also takes the screen away: write to the log file from then on.
+exit_on_lost_session() {
+  exec >> "$LOG_FILE" 2>&1
+  exit 129
+}
+
+# Keep this update's backup; remove the ones earlier updates made here.
+remove_older_update_backups() {
+  local dir
+  for dir in "$PAYRAM_HOME/.payram-backups"/*/; do
+    dir="${dir%/}"
+    if [[ -f "$dir/config.env" && "$dir" != "$UPDATE_BACKUP_DIR" ]]; then rm -rf "$dir"; fi
+  done
+}
+
+# --- DIGITALOCEAN DROPLETS FROM OLDER SNAPSHOTS ---
+# The 1-Click image installs PayRam with this script. Older snapshots ran it
+# their own way: payram.service started a container named payram-mainnet and
+# deleted it on every stop, which payram-updater cannot work with. --update
+# turns such a droplet into a normal install once, on the version it already
+# runs, and then updates it like any other. If PayRam does not answer after the
+# change, the droplet is put back as it was.
+DROPLET_UNIT="/etc/systemd/system/payram.service"
+DROPLET_CONTAINER="payram-mainnet"
+DROPLET_DATA_DIR="/root/payram"
+# The service file last: without it this is no longer an older droplet.
+DROPLET_FILES=(/var/lib/cloud/scripts/per-instance/001-payram-first-boot.sh /opt/payram/welcome.sh /etc/update-motd.d/99-image-readme
+  /usr/local/bin/payram-{logs,provision-secrets,status,use-external-db,wait-for-db} "$DROPLET_UNIT")
+DROPLET_MARKER=".droplet-conversion"   # in PAYRAM_INFO_DIR from before the first change until the last
+DROPLET_CONVERSION=""       # "running" while undo_droplet_conversion has something to put back
+
+# A droplet someone moved by hand is a normal install, whatever is left of the
+# old service file: it has a payram container or a config.env, and no marker.
+is_older_droplet() {
+  grep -qs -- "--name $DROPLET_CONTAINER" "$DROPLET_UNIT" || return 1
+  if [[ -f "$PAYRAM_INFO_DIR/$DROPLET_MARKER" ]]; then return 0; fi
+  if payram_container_exists; then return 1; fi
+  payram_container_exists "$DROPLET_CONTAINER" || [[ ! -f "$PAYRAM_INFO_DIR/config.env" ]]
+}
+
+# True when the data folder, or a folder in it, is on a disk of its own.
+droplet_data_is_mounted() {
+  [[ -L "$DROPLET_DATA_DIR" ]] \
+    || awk -v dir="$DROPLET_DATA_DIR" '$5 == dir || index($5, dir "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+# Names of settings and folders the droplet's container has and a normal
+# install does not carry over (someone edited payram.service or payram.env).
+# Names only: a value can be a secret.
+unknown_droplet_settings() {
+  local image_id="$1" line
+  local known=" AES_KEY BLOCKCHAIN_NETWORK_TYPE SERVER SSL_CERT_PATH POSTGRES_HOST POSTGRES_PORT POSTGRES_DATABASE POSTGRES_USERNAME POSTGRES_PASSWORD ${PASSTHROUGH_ENV_VARS[*]} "
+  local from_image
+  from_image="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image_id")"
+  while IFS= read -r line; do
+    [[ -n "${line#*=}" && "$known" != *" ${line%%=*} "* && "$line" != "PAYMENTS_APP_SERVER_URL=https://x.payram.com" ]] || continue
+    grep -qxF -- "$line" <<< "$from_image" || echo "setting ${line%%=*}"
+  done < <(docker inspect --type container "$DROPLET_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}')
+  docker inspect --type container "$DROPLET_CONTAINER" --format '{{range .Mounts}}{{.Source}}:{{.Destination}}{{println}}{{end}}' \
+    | grep -vxE "|$DROPLET_DATA_DIR:/root/payram|$DROPLET_DATA_DIR/log/supervisord:/var/log|$DROPLET_DATA_DIR/db/postgres:/var/lib/payram/db/postgres|/etc/letsencrypt:/etc/letsencrypt" \
+    | sed 's/^/folder /' || true
+}
+
+# Write config.env from what the droplet's running container uses. The droplet
+# keeps running as it was until this is done.
+save_droplet_configuration() {
+  local image_id unknown name
+  if ! payram_container_exists "$DROPLET_CONTAINER"; then
+    log "ERROR" "PayRam is not running on this droplet. Start it first: systemctl start payram"
+    return 1
+  fi
+  # The same folder under both names: a run was cut off after moving it.
+  if [[ -e "$PAYRAM_CORE_DIR" && ! "$PAYRAM_CORE_DIR" -ef "$DROPLET_DATA_DIR" ]] && ! rmdir "$PAYRAM_CORE_DIR" 2>/dev/null; then
+    log "ERROR" "$PAYRAM_CORE_DIR already exists, so this droplet's data cannot take its place. Nothing was changed."
+    return 1
+  fi
+  # Moving it would break the mount at the next restart, and an update's way back
+  # needs the data and its backup on one disk.
+  if [[ ! -e "$PAYRAM_CORE_DIR" ]] && droplet_data_is_mounted; then
+    log "ERROR" "$DROPLET_DATA_DIR is on a disk of its own, which this change does not support. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  image_id="$(docker inspect --type container --format '{{.Image}}' "$DROPLET_CONTAINER")"
+  unknown="$(unknown_droplet_settings "$image_id")"
+  if [[ -n "$unknown" ]]; then
+    log "ERROR" "This droplet's PayRam was given extra settings that would be lost, so nothing was changed. Remove them from $DROPLET_UNIT or /etc/payram/payram.env if you do not need them, or ask PayRam support:"
+    printf '%s\n' "$unknown" | sed 's/^/   /'
+    return 1
+  fi
+
+  NETWORK_TYPE="$(detect_container_env_value BLOCKCHAIN_NETWORK_TYPE "$DROPLET_CONTAINER")"
+  SERVER="$(detect_container_env_value SERVER "$DROPLET_CONTAINER")"
+  SSL_CERT_PATH="$(detect_container_env_value SSL_CERT_PATH "$DROPLET_CONTAINER")"
+  DB_HOST="$(detect_container_env_value POSTGRES_HOST "$DROPLET_CONTAINER")"
+  DB_PORT="$(detect_container_env_value POSTGRES_PORT "$DROPLET_CONTAINER")"
+  DB_NAME="$(detect_container_env_value POSTGRES_DATABASE "$DROPLET_CONTAINER")"
+  DB_USER="$(detect_container_env_value POSTGRES_USERNAME "$DROPLET_CONTAINER")"
+  # Without one, the bundled database: the value every install passes for it.
+  DB_PASSWORD="$(detect_container_env_value POSTGRES_PASSWORD "$DROPLET_CONTAINER")"
+  DB_PASSWORD="${DB_PASSWORD:-payram123}"
+  for name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+    printf -v "$name" '%s' "$(detect_container_env_value "$name" "$DROPLET_CONTAINER")"
+  done
+  if database_is_bundled && [[ ! -f "$DROPLET_DATA_DIR/db/postgres/PG_VERSION" ]]; then
+    log "ERROR" "PayRam's database is not in $DROPLET_DATA_DIR. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  AES_KEY="$(read_key_file "$DROPLET_DATA_DIR/keys/$INSTALL_KEY_FILE_NAME")"
+  AES_KEY="${AES_KEY:-$(detect_container_env_value AES_KEY "$DROPLET_CONTAINER")}"
+  if [[ -z "$AES_KEY" ]]; then
+    log "ERROR" "The install key was not found on this droplet. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  RETAINED_PORTS="$(detect_container_published_ports "$DROPLET_CONTAINER" | tr '\n' ' ')"
+  if [[ -z "$RETAINED_PORTS" ]]; then
+    log "ERROR" "This droplet's PayRam publishes no port, so $DROPLET_UNIT was changed in a way a normal install does not support. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+
+  # "latest" moves with every download; the version it holds now does not.
+  IMAGE_TAG="$(payram_image_version "$image_id")"
+  if [[ -z "$IMAGE_TAG" ]]; then
+    log "ERROR" "Cannot tell which PayRam version this droplet runs. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  docker tag "$image_id" "payramapp/payram:$IMAGE_TAG" || return 1
+  mkdir -p "$PAYRAM_INFO_DIR" && touch "$PAYRAM_INFO_DIR/$DROPLET_MARKER" && save_configuration && sync
+}
+
+# Runs on every exit. Puts the droplet back when its conversion did not finish.
+undo_droplet_conversion() {
+  local report
+  [[ "$DROPLET_CONVERSION" == running ]] || return 0
+  DROPLET_CONVERSION=""
+  set +e
+  trap '' INT TERM HUP
+  log "WARN" "The change did not finish. Putting this droplet back as it was..."
+  report="$PAYRAM_HOME/payram-droplet-report.log"
+  (umask 077; docker logs --tail 200 payram > "$report" 2>&1)
+  docker rm -f payram >/dev/null 2>&1
+  # The service starts "latest": make that the version that ran, also when a
+  # newer one was downloaded meanwhile.
+  docker tag "payramapp/payram:$IMAGE_TAG" payramapp/payram:latest
+  # The folder goes back only to where nothing is: never into another one.
+  if [[ "$(readlink "$DROPLET_DATA_DIR")" == "$PAYRAM_CORE_DIR" ]]; then rm -f "$DROPLET_DATA_DIR"; fi
+  if [[ -e "$PAYRAM_CORE_DIR" && ! -e "$DROPLET_DATA_DIR" ]]; then
+    mv "$PAYRAM_CORE_DIR" "$DROPLET_DATA_DIR"
+  fi
+  rm -f "$PAYRAM_INFO_DIR/config.env" "$PAYRAM_INFO_DIR/$DROPLET_MARKER"
+  systemctl enable --now "$(basename "$DROPLET_UNIT")" >/dev/null 2>&1
+  if wait_until_payram_answers "$HEALTH_WAIT_MINUTES" "$DROPLET_CONTAINER"; then
+    log "SUCCESS" "PayRam runs on this droplet as it did before. It was not updated. Details for PayRam support: $LOG_FILE and $report"
+  else
+    log "ERROR" "PayRam did not start again. Its data is safe in $DROPLET_DATA_DIR. See: journalctl -u payram"
+  fi
+}
+
+# Every step checks itself: the callers use `|| return`, which turns set -e off.
+move_droplet_to_standard_layout() {
+  local unit
+  unit="$(basename "$DROPLET_UNIT")"
+  systemctl disable "$unit" >/dev/null 2>&1 || return 1
+  # Stopped here first: the unit gives the database only ten seconds.
+  docker stop -t 120 "$DROPLET_CONTAINER" >/dev/null 2>&1
+  systemctl stop "$unit" || return 1
+  docker rm -f "$DROPLET_CONTAINER" >/dev/null 2>&1
+  docker stop -t 120 payram >/dev/null 2>&1   # half made by a run that was cut off
+  docker rm payram >/dev/null 2>&1
+
+  if [[ ! -e "$PAYRAM_CORE_DIR" ]]; then
+    mv "$DROPLET_DATA_DIR" "$PAYRAM_CORE_DIR" || return 1
+  fi
+  # The old path keeps working, for backup jobs that use it.
+  [[ -e "$DROPLET_DATA_DIR" ]] || ln -s "$PAYRAM_CORE_DIR" "$DROPLET_DATA_DIR" || return 1
+  if database_is_bundled && ! database_files_on_host; then
+    log "ERROR" "PayRam's database is not in $PAYRAM_CORE_DIR, so it would start empty"
+    return 1
+  fi
+
+  build_publish_args
+  run_payram_container || return 1
+  if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+    log "ERROR" "PayRam did not answer after the change"
+    return 1
+  fi
+}
+
+convert_older_droplet() {
+  local file kept="$PAYRAM_HOME/.payram-backups/droplet-setup"
+  if [[ "$PAYRAM_HOME" != /root ]]; then
+    log "ERROR" "On a DigitalOcean droplet PayRam belongs to root. Log in as root and run this again."
+    return 1
+  fi
+  log "INFO" "This is a DigitalOcean droplet from an older snapshot. It becomes a normal PayRam install first: same version, same data, and PayRam is away for a moment."
+  if [[ -f "$PAYRAM_INFO_DIR/config.env" && ! -f "$PAYRAM_INFO_DIR/$DROPLET_MARKER" ]]; then
+    log "ERROR" "$PAYRAM_INFO_DIR/config.env exists, but not from this step, so it may not match this droplet. Nothing was changed. Move it away and run this again."
+    return 1
+  fi
+  # The service is off only when an earlier run was cut off (power loss) after it
+  # saved the settings: go on from them. Otherwise read what runs now.
+  if [[ ! -f "$PAYRAM_INFO_DIR/config.env" ]] || payram_container_exists "$DROPLET_CONTAINER" \
+     || systemctl is-enabled --quiet "$(basename "$DROPLET_UNIT")"; then
+    detect_system_info
+    save_droplet_configuration || return 1
+  fi
+  load_configuration || return 1
+
+  if ! payram_answers; then
+    trap undo_droplet_conversion EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap exit_on_lost_session HUP
+    DROPLET_CONVERSION=running
+    move_droplet_to_standard_layout || return 1
+    DROPLET_CONVERSION=""
+    trap - EXIT INT TERM HUP
+  fi
+  # On the disk, and the same key, before the other copies of it go.
+  sync
+  if [[ "$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")" != "$AES_KEY" ]]; then
+    log "ERROR" "The install key was not saved in $PAYRAM_CORE_DIR/keys. PayRam runs; please contact PayRam support before you update it."
+    return 1
+  fi
+  save_configuration || return 1
+
+  if command -v ufw >/dev/null 2>&1; then
+    # The updater listens on Docker's bridge, which the droplet's firewall blocks.
+    ufw allow in on docker0 to any port 2567 proto tcp >/dev/null || true
+    if database_is_bundled; then ufw delete allow 5432/tcp >/dev/null 2>&1 || true; fi
+  fi
+  # The old setup is kept, private, but no longer runs.
+  (umask 077; mkdir -p "$kept")
+  for file in "${DROPLET_FILES[@]}"; do
+    if [[ -e "$file" ]]; then mv -f "$file" "$kept/"; fi
+  done
+  # Its settings files are not: they hold the install key and the database
+  # password, which are in the keys folder and config.env now. After the service,
+  # which would start on an empty database without them.
+  for file in "$PAYRAM_CORE_DIR/payram.env" /etc/payram/payram.env; do
+    if [[ -f "$file" ]]; then shred_file "$file"; fi
+  done
+  rm -f "$PAYRAM_INFO_DIR/$DROPLET_MARKER"
+  systemctl daemon-reload
+  log "SUCCESS" "This droplet is a normal PayRam install now"
+  log "WARN" "If you have your own backup job, certificate renewal or scripts, change them: the data is in $PAYRAM_CORE_DIR (was $DROPLET_DATA_DIR) and the container is called payram (was $DROPLET_CONTAINER)"
+}
+
 # Container update workflow
 update_payram_container() {
   log "INFO" "Starting PayRam update process..."
   
   # Load existing configuration
   get_payram_directories
+  if is_older_droplet; then
+    convert_older_droplet || return 1
+  fi
+  hold_updater_lock || return 1
   if ! load_configuration; then
     log "ERROR" "Cannot update - no existing configuration found"
     log "INFO" "Please run initial setup first (without --update flag)"
     return 1
   fi
   
+  check_bundled_database_sslmode || return 1
+  check_database_tls_before_update || return 1
+
   # Validate upgrade readiness
   if ! validate_upgrade_readiness; then
     log "ERROR" "Upgrade validation failed"
@@ -3006,7 +4099,11 @@ update_payram_container() {
   print_color "yellow" "3) Cancel update"
   
   while true; do
-    read -e -p "Select option (1-3): " choice
+    if [[ "$ASSUME_YES" == true ]]; then
+      choice=1
+    else
+      read -e -p "Select option (1-3): " choice
+    fi
     case $choice in
       1)
         IMAGE_TAG="$target_tag"
@@ -3035,9 +4132,13 @@ update_payram_container() {
   log "INFO" "  Network: $NETWORK_TYPE"
   log "INFO" "  Server: $SERVER"
   log "INFO" "  Database: $DB_HOST:$DB_PORT/$DB_NAME"
+  database_is_bundled || log "INFO" "  Database TLS: ${POSTGRES_SSLMODE:-prefer}$(! sslmode_allows_plaintext "${POSTGRES_SSLMODE:-}" && [[ -f "$(database_ca_file)" ]] && printf ' (CA certificate %s)' "$(database_ca_file)")"
+  warn_database_tls
   warn_waiting_payouts_end_at_update "$(running_payram_version)"
   
-  read -e -p "Press [Enter] to proceed with update..."
+  if [[ "$ASSUME_YES" != true ]]; then
+    read -e -p "Press [Enter] to proceed with update..."
+  fi
 
   # Same tag: nothing to download. A restart keeps every published port, so
   # it is enough unless the container still publishes the database port;
@@ -3051,6 +4152,7 @@ update_payram_container() {
       log "INFO" "Same version selected — restarting container without re-pulling..."
       restart_payram_container || return 1
       log "SUCCESS" "PayRam restarted on $IMAGE_TAG"
+      repair_certificate_renewal
       install_updater_or_warn
       return 0
     fi
@@ -3073,6 +4175,95 @@ update_payram_container() {
 # failed download leaves PayRam as it was: a same-version recreate uses the
 # local image and downloads it only when it is missing; a version change
 # always downloads. Old images are removed only after the new container runs.
+# connect_with_new_image: does PayRam in the image about to run reach its
+# external database? It asks PayRam's own database client, as PayRam's own user:
+# psql accepts certificates PayRam refuses (a name only in the CN), and root
+# reads a CA file PayRam cannot. Prints PayRam's reason when it does not.
+connect_with_new_image() {
+  local image="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" name env_args=()
+  mkdir -p "$PAYRAM_CORE_DIR/log"   # the --tmpfs below needs it: the data folder is read-only there
+  for name in POSTGRES_SSLMODE PGSSLROOTCERT; do
+    if [[ -n "${!name:-}" ]]; then env_args+=(-e "$name"); fi
+  done
+  (
+    export POSTGRES_PASSWORD="$DB_PASSWORD" POSTGRES_SSLMODE PGSSLROOTCERT
+    docker run --rm --name payram-database-check --user payram --entrypoint /payram \
+      ${env_args[@]+"${env_args[@]}"} -e POSTGRES_PASSWORD \
+      -e POSTGRES_HOST="$DB_HOST" -e POSTGRES_PORT="$DB_PORT" \
+      -e POSTGRES_DATABASE="$DB_NAME" -e POSTGRES_USERNAME="$DB_USER" \
+      -v "$PAYRAM_CORE_DIR":/root/payram:ro --tmpfs /root/payram/log:mode=1777 \
+      "$image" check-database 2>&1 >/dev/null
+  ) | awk '/^check-database: / { on = 1; sub(/^check-database: /, "") } on { gsub(/[[:space:]]+/, " "); sub(/^ /, ""); printf "%s%s", sep, $0; sep = " " }' | cut -c1-600
+  return "${PIPESTATUS[0]}"
+}
+
+# check_database_with_new_image [new-install]: called once the new image is here
+# and before anything is stopped or removed. An external database has no copy to
+# go back to.
+check_database_with_new_image() {
+  local version reason name running=""
+  if database_is_bundled; then return 0; fi
+  # config.env can hold another login than PayRam runs with: changed by hand, or
+  # a password with a $ that an older version of this script saved unquoted.
+  for name in HOST PORT DATABASE USERNAME PASSWORD; do running+="$(detect_container_env_value "POSTGRES_$name")|"; done
+  if payram_container_running && [[ -n "$(detect_container_env_value POSTGRES_PASSWORD)" && "$running" != "$DB_HOST|${DB_PORT:-5432}|$DB_NAME|$DB_USER|$DB_PASSWORD|" ]] \
+     && ! database_probe "${POSTGRES_SSLMODE:-prefer}"; then
+    log "ERROR" "PayRam runs with another database login than the one saved in $PAYRAM_INFO_DIR/config.env, and the saved one does not work. Nothing was changed: PayRam keeps running. Correct the DB_ lines in that file (the password in single quotes), then run this again."
+    return 1
+  fi
+  version="$(payram_image_version "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}")"
+  if [[ -z "$version" ]]; then return 0; fi
+  # A container made by hand can have its CA file in a folder of its own, which
+  # the new container does not get.
+  case "${PGSSLROOTCERT:-}" in
+    ""|system|/etc/ssl/*) ;;
+    *)
+      if [[ "$PGSSLROOTCERT" != /root/payram/* || ! -f "$PAYRAM_CORE_DIR/${PGSSLROOTCERT#/root/payram/}" ]]; then
+        log "ERROR" "PayRam's container uses the CA certificate $PGSSLROOTCERT, which the new one would not have. Nothing was changed. Copy it to $PAYRAM_CORE_DIR/tls/, add the line PGSSLROOTCERT=/root/payram/tls/<file name> to $PAYRAM_INFO_DIR/config.env, and run this again."
+        return 1
+      fi ;;
+  esac
+  if version_is_below "$version" "$DATABASE_CHECK_VERSION"; then
+    # Older versions have no such command and do not read tls/db-ca.crt: what
+    # psql verified with that file, PayRam would refuse. Fine when it does not need it.
+    if [[ "${POSTGRES_SSLMODE:-}" == verify-* && -z "${PGSSLROOTCERT:-}" && -e "$(database_ca_file)" ]] \
+       && ! database_probe "$POSTGRES_SSLMODE" without-ca; then
+      if [[ "${1:-}" == new-install && -z "${INVOKED_POSTGRES_SSLMODE:-}" ]]; then
+        POSTGRES_SSLMODE=require
+        log "WARN" "PayRam $version connects encrypted to your database (require) but does not check its certificate with $(database_ca_file) yet. Once you run PayRam $DATABASE_CHECK_VERSION or later, turn that on with: sudo env POSTGRES_SSLMODE=verify-full bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'"
+        return 0
+      fi
+      log "ERROR" "PayRam $version does not use the CA certificate $(database_ca_file); that needs PayRam $DATABASE_CHECK_VERSION or later. Install a later version, or run this again with POSTGRES_SSLMODE=require (encrypted, without checking the certificate)."
+      return 1
+    fi
+    return 0
+  fi
+  log "INFO" "Checking that PayRam $version reaches your database..."
+  if reason="$(connect_with_new_image)"; then return 0; fi
+  if [[ "${1:-}" == new-install && -z "${INVOKED_POSTGRES_SSLMODE:-}" && "$POSTGRES_SSLMODE" == verify-full ]]; then
+    # The installer chose verify-full with psql, which is less strict about names.
+    POSTGRES_SSLMODE=verify-ca
+    if connect_with_new_image >/dev/null; then
+      log "WARN" "The database's certificate is signed by your CA, but does not name $DB_HOST the way PayRam needs it (${reason:-no reason given}). PayRam connects encrypted and checks the certificate, not the name (verify-ca)."
+      return 0
+    fi
+    POSTGRES_SSLMODE=verify-full
+  fi
+  log "ERROR" "PayRam $version cannot connect to your database: ${reason:-no reason given}"
+  if payram_container_exists; then
+    log "ERROR" "Nothing was changed: PayRam keeps running as it was."
+  fi
+  return 1
+}
+
+# An earlier way back stopped half way (power loss, full disk): the database or
+# the key may be missing here, and a start would make new ones.
+refuse_half_restored_data() {
+  [[ -f "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER" ]] || return 0
+  log "ERROR" "An earlier update stopped while it was putting PayRam's data back. Nothing is lost: the data is in $(cat "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"). Nothing was changed; please contact PayRam support."
+  return 1
+}
+
 deploy_payram_container_update() {
   local is_same_version="${1:-false}"
   local image="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
@@ -3085,9 +4276,14 @@ deploy_payram_container_update() {
     running_ref="$(detect_container_image)"
   fi
 
-  # Generate AES key if not exists
+  refuse_half_restored_data || return 1
+
+  # The data was encrypted with the key PayRam runs with: never make a new one here.
+  AES_KEY="${AES_KEY:-$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")}"
+  AES_KEY="${AES_KEY:-$(detect_container_env_value AES_KEY)}"
   if [[ -z "$AES_KEY" ]]; then
-    generate_aes_key || return 1
+    log "ERROR" "PayRam's install key was not found in $PAYRAM_CORE_DIR/keys, $PAYRAM_INFO_DIR or the PayRam container. Nothing was changed. Put your backup of it in $PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME, then run this again."
+    return 1
   fi
   # An install made before v3.14 keeps its key in config.env or in
   # ~/.payraminfo/aes/: save it to keys/install.key now, before anything is
@@ -3106,6 +4302,7 @@ deploy_payram_container_update() {
   fi
 
   carry_api_listen_for_published_api
+  check_database_with_new_image || return 1
 
   # Going below v3.14: prepare the data for the older version before anything is
   # stopped. Only a running v3.14+ container to a target KNOWN to be older.
@@ -3119,9 +4316,51 @@ deploy_payram_container_update() {
     fi
   fi
 
-  if payram_container_exists; then
+  # A new version gets a backup first. Going back to a version before v3.14
+  # ("prepared") does not: its old container is locked and cannot be put back.
+  local has_backup=false has_way_back=false
+  if [[ "$is_same_version" != true && "$prepared" != true ]] && payram_container_exists; then
+    if database_is_bundled && [[ "$OS_FAMILY" != "macos" ]] && ! database_files_on_host; then
+      log "ERROR" "PayRam's database is not in $PAYRAM_CORE_DIR, so the new version would start empty. Nothing was changed. Run this as the user who installed PayRam."
+      return 1
+    fi
+    if ! database_is_bundled && [[ "$DATABASE_BACKED_UP" != true ]] && ! payram_container_running; then
+      log "ERROR" "PayRam is not running, so it cannot back up your database. Nothing was changed. Start it (docker start payram) and run this again; or make a backup or snapshot at your database host, then run:"
+      print_color "gray" "  $(build_remote_command sudo --update --tag="$IMAGE_TAG" --yes --database-backed-up)"
+      return 1
+    fi
+    prepare_update_backup || return 1
+    has_backup=true
+    if database_files_on_host; then
+      has_way_back=true
+      trap undo_unfinished_update EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap exit_on_lost_session HUP
+    elif ! database_is_bundled; then
+      export_external_database || return 1
+    else
+      log "WARN" "The database is in a Docker volume on macOS, so it is not part of the backup"
+    fi
+  fi
+
+  if [[ "$has_way_back" == true ]]; then
+    log "INFO" "Stopping PayRam to copy its data. PayRam is offline until the new version runs; please leave this open..."
+    UNFINISHED_UPDATE=stopped
+    stop_payram 120
+    if ! copy_data_folder; then
+      log "ERROR" "PayRam's data could not be copied"
+      return 1
+    fi
+    log "SUCCESS" "Backup: $UPDATE_BACKUP_DIR (keep it private: it holds your keys)"
+    if docker inspect "$PREVIOUS_CONTAINER" >/dev/null 2>&1; then
+      docker rm -f "$PREVIOUS_CONTAINER" >/dev/null   # left by an update that lost power
+    fi
+    UNFINISHED_UPDATE=replaced
+    docker rename payram "$PREVIOUS_CONTAINER"
+  elif payram_container_exists; then
     log "INFO" "Stopping existing PayRam container..."
-    docker stop payram >/dev/null 2>&1 || true
+    stop_payram 60 2>/dev/null || true
     log "INFO" "Removing the old PayRam container..."
     if ! docker rm -v payram >/dev/null 2>&1; then
       if [[ "$prepared" == true ]]; then
@@ -3139,8 +4378,23 @@ deploy_payram_container_update() {
   save_configuration
 
   log "INFO" "Starting updated PayRam container..."
-  # The running check below reports a container that did not start.
-  run_payram_container || true
+  # Without a way back, the running check below reports a container that did not start.
+  if ! run_payram_container && [[ "$has_way_back" == true ]]; then
+    log "ERROR" "PayRam $IMAGE_TAG could not be started"
+    return 1
+  fi
+
+  # With a way back, the new version stays only if it answers.
+  if [[ "$has_way_back" == true ]]; then
+    log "INFO" "Waiting for PayRam $IMAGE_TAG to answer (up to $HEALTH_WAIT_MINUTES minutes)..."
+    if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+      log "ERROR" "PayRam $IMAGE_TAG did not start"
+      return 1
+    fi
+    UNFINISHED_UPDATE=""
+    trap - EXIT INT TERM HUP
+    docker rm "$PREVIOUS_CONTAINER" >/dev/null 2>&1 || true
+  fi
 
   # Verify deployment
   sleep 5
@@ -3150,6 +4404,7 @@ deploy_payram_container_update() {
     # Perform health check
     if perform_health_check; then
       log "SUCCESS" "PayRam application is healthy and ready!"
+      if [[ "$has_backup" == true ]]; then remove_older_update_backups; fi
     else
       log "WARN" "Container started but health check failed - may need time to initialize"
     fi
@@ -3160,6 +4415,8 @@ deploy_payram_container_update() {
       log "INFO" "Cleaning up old PayRam images..."
       remove_payram_images "$image"
     fi
+
+    repair_certificate_renewal
 
     # Install/update the updater service for existing deployments
     install_updater_or_warn
@@ -3178,6 +4435,8 @@ deploy_payram_container_update() {
 # Recreate PayRam container with updated env — data is NEVER deleted (no docker rm -v)
 reconfigure_container() {
   log "INFO" "Recreating PayRam container with updated configuration..."
+  refuse_half_restored_data || return 1
+  hold_updater_lock || return 1
 
   # Save the install key to keys/install.key before anything is stopped.
   persist_install_key || return 1
@@ -3185,9 +4444,20 @@ reconfigure_container() {
   # Retain the existing container's published ports across the recreate
   # (must run before the docker rm below).
   build_publish_args
+  # An install made without a certificate publishes port 80 only, and with one
+  # PayRam answers on 443.
+  if [[ -n "${SSL_CERT_PATH:-}" && " $RETAINED_PORTS " != *:443[\ /]* ]]; then
+    if is_port_free 443; then
+      RETAINED_PORTS="${RETAINED_PORTS:+$RETAINED_PORTS }443:443"
+      build_publish_args
+      save_configuration || return 1
+    else
+      log "WARN" "Port 443 is in use by another service, so PayRam's HTTPS is not reachable from outside"
+    fi
+  fi
 
   print_color "yellow" "⏹️  Stopping PayRam container..."
-  docker stop payram 2>/dev/null || true
+  stop_payram 60 2>/dev/null || true
   print_color "green" "   ✅ Stopped"
 
   print_color "yellow" "🗑️  Removing container (volumes and data preserved)..."
@@ -3239,9 +4509,21 @@ configure_ssl_update_letsencrypt() {
 
   local new_cert_path="/etc/letsencrypt/live/$new_domain"
 
+  # Your own certificate is where Let's Encrypt's goes. PayRam cannot start
+  # without the one it uses, so that is not moved while PayRam uses it.
+  local own_certificate=""
+  if [[ -d "$new_cert_path" && ! -f "/etc/letsencrypt/renewal/$new_domain.conf" ]]; then
+    if [[ "${SSL_CERT_PATH%/}" == "$new_cert_path" ]]; then
+      print_color "yellow" "PayRam uses your own certificate for $new_domain. Choose 'Remove SSL' first, then Let's Encrypt."
+      return 1
+    fi
+    own_certificate="$new_cert_path.own-$(date +%Y%m%d-%H%M%S)"
+    print_color "gray" "   Your own certificate for $new_domain will be kept in $own_certificate"
+  fi
+
   # Check if a valid cert already exists for this domain — avoid rate limit hits
   local need_certbot=true
-  if [[ -f "$new_cert_path/fullchain.pem" ]] && \
+  if [[ -z "$own_certificate" && -f "$new_cert_path/fullchain.pem" ]] && \
      openssl x509 -in "$new_cert_path/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
     print_color "green" "ℹ️  Valid certificate already exists for $new_domain"
     read -e -p "   Force-renew anyway? (y/N): " force_renew
@@ -3266,11 +4548,7 @@ configure_ssl_update_letsencrypt() {
 
   echo
 
-  # If domain changed from a previous LE setup, remove old cert + cron first
-  if [[ "${SSL_MODE:-}" == "letsencrypt" && -n "$current_domain" && "$new_domain" != "$current_domain" ]]; then
-    print_color "yellow" "🗑️  Removing old certificate for $current_domain..."
-    cleanup_letsencrypt_cert "$current_domain"
-  fi
+  local record="/etc/letsencrypt/renewal/$new_domain.conf"
 
   if [[ "$need_certbot" == true ]]; then
     if ! command -v certbot >/dev/null 2>&1; then
@@ -3281,44 +4559,51 @@ configure_ssl_update_letsencrypt() {
       fi
       print_color "green" "   ✅ Certbot installed"
     fi
+    install_certificate_script || return 1
 
-    # Stop container to free port 80 before certbot standalone
-    print_color "yellow" "⏹️  Stopping PayRam (freeing port 80)..."
-    docker stop payram 2>/dev/null || true
-    print_color "green" "   ✅ Stopped"
-
-    print_color "yellow" "🔐 Generating certificate for $new_domain..."
+    # certbot stops PayRam to free port 80 and starts it again. When this is
+    # interrupted, or the SSH session is lost, the trap does.
+    trap '"$CERTIFICATE_SCRIPT" start' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap exit_on_lost_session HUP
+    if [[ -n "$own_certificate" ]]; then mv "$new_cert_path" "$own_certificate" || return 1; fi
+    print_color "yellow" "🔐 Generating certificate for $new_domain (PayRam pauses meanwhile)..."
     local force_flag=""
     [[ -f "$new_cert_path/fullchain.pem" ]] && force_flag="--force-renewal"
     # shellcheck disable=SC2086
     if ! certbot certonly --standalone --non-interactive --agree-tos \
-        --email "$le_email" --domains "$new_domain" $force_flag; then
+        --email "$le_email" --domains "$new_domain" $force_flag \
+        --pre-hook "$CERTIFICATE_SCRIPT stop" --post-hook "$CERTIFICATE_SCRIPT start"; then
       print_color "red" "   ❌ Certificate generation failed"
       print_color "yellow" "   Common causes: domain not pointing to this server, port 80 blocked"
-      print_color "yellow" "   Restarting PayRam on old configuration..."
-      docker start payram 2>/dev/null || true
-      return 1
+      print_color "yellow" "   PayRam keeps running with the configuration it had"
+      if [[ -n "$own_certificate" && ! -e "$new_cert_path" ]]; then mv "$own_certificate" "$new_cert_path"; fi
+      return 1   # the trap makes sure of it
     fi
+    trap - EXIT INT TERM HUP
     print_color "green" "   ✅ Certificate generated"
 
     if ! validate_ssl_certificate "$new_cert_path"; then
       print_color "red" "❌ Certificate validation failed"
-      docker start payram 2>/dev/null || true
       return 1
     fi
     print_color "green" "   ✅ Certificate validated"
-
-    setup_certbot_renewal "$new_domain"
-  else
-    # Cert already valid — just stop before container recreation
-    print_color "yellow" "⏹️  Stopping PayRam..."
-    docker stop payram 2>/dev/null || true
-    print_color "green" "   ✅ Stopped"
   fi
 
+  local old_mode="${SSL_MODE:-}"
+  hold_updater_lock || return 1
   update_ssl_in_config "$new_cert_path" "letsencrypt"
   if reconfigure_container; then
-    perform_health_check
+    perform_health_check || true
+    if [[ "$old_mode" == "letsencrypt" && -n "$current_domain" && "$new_domain" != "$current_domain" ]] \
+       && wait_until_payram_answers "$HEALTH_WAIT_MINUTES" && payram_answers payram https; then
+      print_color "yellow" "🗑️  Removing old certificate for $current_domain..."
+      cleanup_letsencrypt_cert "$current_domain"
+    fi
+    if [[ -f "$record" ]]; then
+      if setup_certbot_renewal "$new_domain"; then check_certificate_renewal "$new_domain"; fi
+    fi
     echo
     print_color "green" "✅ SSL updated successfully!"
     print_color "gray" "   Mode:   Let's Encrypt"
@@ -3376,23 +4661,6 @@ configure_ssl_update_custom() {
   fi
   print_color "green" "   ✅ Certificate validated"
 
-  # Clean up LE artifacts when switching away from Let's Encrypt
-  if [[ "${SSL_MODE:-}" == "letsencrypt" ]]; then
-    if [[ -n "$current_domain" && "$new_domain" != "$current_domain" ]]; then
-      print_color "yellow" "🗑️  Removing old Let's Encrypt certificate for $current_domain..."
-      cleanup_letsencrypt_cert "$current_domain"
-    else
-      # Same domain but switching from LE to custom — remove cron only (user manages renewal now)
-      print_color "yellow" "🗑️  Removing Let's Encrypt auto-renewal (you manage this cert manually)..."
-      if [[ "$OS_FAMILY" == "macos" ]]; then
-        su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null | grep -vE 'certbot.*restart payram' | crontab -" || true
-      else
-        rm -f /etc/cron.d/payram-certbot-renewal 2>/dev/null || true
-      fi
-      print_color "green" "   ✅ Auto-renewal cron removed"
-    fi
-  fi
-
   # Same path + custom mode = cert rotated in-place, only restart needed (env unchanged)
   if [[ "$same_path" == true ]]; then
     print_color "yellow" "🔄 Certificate path unchanged — restarting container to apply new cert..."
@@ -3409,9 +4677,32 @@ configure_ssl_update_custom() {
   read -e -p "Proceed? (y/N): " confirm
   [[ ! "$confirm" =~ ^[Yy]$ ]] && return 0
 
+  local old_mode="${SSL_MODE:-}"
+  hold_updater_lock || return 1
   update_ssl_in_config "$new_cert_path" "custom"
   if reconfigure_container; then
-    perform_health_check
+    perform_health_check || true
+    if [[ "$old_mode" == "letsencrypt" ]]; then
+      remove_certificate_job
+      if [[ -n "$current_domain" && "$new_domain" != "$current_domain" ]]; then
+        # Let's Encrypt's certificate goes only when PayRam runs with the new one.
+        if wait_until_payram_answers "$HEALTH_WAIT_MINUTES" && payram_answers payram https; then
+          cleanup_letsencrypt_cert "$current_domain"
+        else
+          log "WARN" "PayRam does not serve HTTPS with the new certificate, so the one for $current_domain was kept. The new certificate's files must be in $new_cert_path itself: PayRam cannot follow a link that leads outside /etc/letsencrypt."
+        fi
+      elif [[ -f "/etc/letsencrypt/renewal/$new_domain.conf" ]] \
+           && [[ "$(openssl x509 -in "$new_cert_path/fullchain.pem" -noout -fingerprint)" != "$(openssl x509 -in "$new_cert_path/cert.pem" -noout -fingerprint 2>/dev/null)" ]]; then
+        # Yours is in the same place: certbot must forget its own, or its timer puts
+        # that back over yours. Deleting takes the files there with it, so yours wait
+        # next to it (-L: they may have been copied over certbot's links).
+        if mkdir -p "$new_cert_path.yours" && cp -pL "$new_cert_path/fullchain.pem" "$new_cert_path/privkey.pem" "$new_cert_path.yours/"; then
+          cleanup_letsencrypt_cert "$new_domain"
+          rm -rf "${new_cert_path:?}"
+          mv "$new_cert_path.yours" "$new_cert_path"
+        fi
+      fi
+    fi
     echo
     print_color "green" "✅ SSL updated successfully!"
     print_color "gray" "   Mode:   Custom Certificate"
@@ -3438,24 +4729,15 @@ configure_ssl_update_remove() {
   read -e -p "Proceed? (y/N): " confirm
   [[ ! "$confirm" =~ ^[Yy]$ ]] && return 0
 
-  if [[ "${SSL_MODE:-}" == "letsencrypt" && -n "$current_domain" ]]; then
-    if [[ "$delete_cert" =~ ^[Yy]$ ]]; then
-      print_color "yellow" "🗑️  Removing Let's Encrypt certificate for $current_domain..."
-      cleanup_letsencrypt_cert "$current_domain"
-    else
-      # Still remove the cron so docker restart side-effect is gone
-      if [[ "$OS_FAMILY" == "macos" ]]; then
-        su - "$ORIGINAL_USER" -c "crontab -l 2>/dev/null | grep -vE 'certbot.*restart payram' | crontab -" || true
-      else
-        rm -f /etc/cron.d/payram-certbot-renewal 2>/dev/null || true
-      fi
-      print_color "green" "   ✅ Auto-renewal cron removed (certificate files kept)"
-    fi
-  fi
-
+  local old_mode="${SSL_MODE:-}"
+  hold_updater_lock || return 1
   update_ssl_in_config "" ""
   if reconfigure_container; then
-    perform_health_check
+    perform_health_check || true
+    if [[ "$old_mode" == "letsencrypt" ]]; then
+      remove_certificate_job
+      if [[ "$delete_cert" =~ ^[Yy]$ ]]; then cleanup_letsencrypt_cert "$current_domain"; fi
+    fi
     echo
     print_color "green" "✅ SSL removed — PayRam running on HTTP"
     print_color "gray" "   Access: http://<your-server>"
@@ -3484,6 +4766,10 @@ configure_ssl_update() {
   # the version the container runs, not an older one config.env recorded.
   build_publish_args
   sync_image_tag_from_container
+  # As an update does: never a weaker connection than PayRam runs with now, and
+  # one PayRam can use. Here, because the steps below stop PayRam.
+  check_database_tls_before_update || return 1
+  check_database_with_new_image || return 1
 
   local current_domain
   current_domain=$(get_current_ssl_domain)
@@ -3551,6 +4837,7 @@ configure_ssl_update() {
 
 # Environment reset
 reset_payram_environment() {
+  get_payram_directories
   print_color "red" "🚨 CRITICAL WARNING: Complete PayRam Environment Reset"
   echo
   print_color "yellow" "This will permanently delete ALL PayRam data including:"
@@ -3561,6 +4848,7 @@ reset_payram_environment() {
   print_color "red" "  🔒 Let's Encrypt certificates and renewal settings"
   print_color "red" "  🐳 All PayRam Docker images"
   print_color "red" "  📋 Cron jobs and renewal tasks"
+  print_color "gray" "  Not the backups of earlier updates in $PAYRAM_HOME/.payram-backups"
   echo
   
   print_color "red" "🔥 Hot Wallet Impact:"
@@ -3569,8 +4857,7 @@ reset_payram_environment() {
   print_color "red" "  • This action CANNOT be undone - backup first!"
   echo
   
-  # Get directories to show what will be deleted
-  get_payram_directories
+  # Show what will be deleted
   
   print_color "blue" "📋 DETAILED REMOVAL PREVIEW:"
   echo
@@ -3734,6 +5021,8 @@ reset_payram_environment() {
     done
   fi
 
+  rm -f "$CERTIFICATE_JOB_ALPINE" "$CERTIFICATE_SCRIPT" "$CERTIFICATE_STOPPED"
+
   if [[ "$removed_cron" == false ]]; then
     print_color "yellow" "  ⚠️  No PayRam cron jobs found"
   fi
@@ -3850,6 +5139,9 @@ reset_payram_environment() {
     print_color "gray" "  • Install key and keys folder permanently deleted"
     print_color "gray" "  • Certificate renewal hooks removed"
     print_color "gray" "  • Cron jobs cleaned up"
+    if [[ -d "$PAYRAM_HOME/.payram-backups" ]]; then
+      print_color "yellow" "  • Kept: the backups of earlier updates in $PAYRAM_HOME/.payram-backups, with the database and the install key. Delete that folder if you do not need them."
+    fi
     echo
     print_color "yellow" "💡 To reinstall PayRam, run:"
     print_color "gray" "   $(build_remote_command sudo)"
@@ -4126,7 +5418,7 @@ display_firewall_notice() {
 
 # Welcome banner with ASCII art
 display_welcome_banner() {
-  clear
+  clear 2>/dev/null || true
   echo
   print_color "cyan" "╔═════════════════════════════════════════════════════════════════╗"
   print_color "cyan" "║                                                                 ║"
@@ -4229,7 +5521,11 @@ install_payram_updater() {
 # new version and an older updater keeps updating it, so a failed updater
 # install is a warning (with the command to run) and the update still succeeds.
 install_updater_or_warn() {
-  install_payram_updater && return 0
+  if install_payram_updater; then
+    sync_updater_database_ca
+    return 0
+  fi
+  sync_updater_database_ca
   log "WARN" "PayRam is updated, but the latest PayRam Updater could not be installed. Dashboard updates keep working with the current one; install the latest with the command above."
   return 0
 }
@@ -4413,6 +5709,7 @@ show_network_selection() {
 # Restart PayRam container
 restart_payram_container() {
   log "INFO" "Starting PayRam container restart..."
+  wait_for_certificate_renewal
   
   # Check if PayRam container exists
   if ! docker ps -a --filter "name=^payram$" --format "{{.Names}}" | grep -q "^payram$"; then
@@ -4464,8 +5761,18 @@ OPTIONS:
     --mainnet               Set up mainnet environment (PRODUCTION mode, use with caution!)
     --tag=<tag>             Specify Docker image tag (required with --update)
     --debug                 Enable debug logging
+    --unattended            With --mainnet or --testnet: install without questions, on HTTP port 80,
+                            with the built-in database, or with the external one in POSTGRES_HOST,
+                            POSTGRES_PORT, POSTGRES_DATABASE, POSTGRES_USERNAME and POSTGRES_PASSWORD.
+                            With --update: like --yes, and go on when a check only warns.
+                            Plain sudo drops POSTGRES_*; set and export them, then run it with
+                            sudo --preserve-env=POSTGRES_HOST,POSTGRES_PORT,... (only names, so the
+                            password is not in the process list)
     -y, --yes               Answer the optional questions with their default (yes), e.g. removing
-                            the old key file ~/.payraminfo/aes/<key> after a v3.14 update
+                            the old key file ~/.payraminfo/aes/<key> after a v3.14 update. With
+                            --update it goes to the target version without asking.
+    --database-backed-up    With --update and an external database: you made your own database
+                            backup, so do not make one here
     -h, --help              Show this help message
 
 OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on updates):
@@ -4485,6 +5792,12 @@ THE INSTALL KEY:
     Installs from before v3.14 are migrated on the next --update; no new
     ~/.payraminfo/aes/<key> files are created.
 
+
+UPDATES:
+    --update copies PayRam's data to ~/.payram-backups before it changes anything (an external
+    database is exported there instead). PayRam is offline while its data is copied. If the new
+    version does not start, the version you had is put back with its data. The backup of the
+    last update is kept; it holds your keys, so keep it private.
 
 REMOTE COMMANDS:
 
@@ -4542,6 +5855,11 @@ check_existing_installation() {
   
   # Initialize directories for checking
   get_payram_directories
+
+  if is_older_droplet; then
+    log "WARN" "PayRam is already installed on this droplet. To update it, run: $(build_remote_command sudo --update)"
+    exit 0
+  fi
   
   # Check for running container (only if docker is available)
   if command -v docker >/dev/null 2>&1 && \
@@ -4563,7 +5881,10 @@ check_existing_installation() {
   fi
   
   # Check for data directories
-  if [[ -d "$PAYRAM_CORE_DIR" ]]; then
+  # Not for the keys folder, an empty log folder or the database's CA certificate
+  # alone: those are there before PayRam first ran (an install that was ended, or
+  # a certificate copied there first, as the README says).
+  if [[ -n "$(find "$PAYRAM_CORE_DIR" -mindepth 1 -maxdepth 1 ! -name keys ! -name tls ! \( -name log -empty \) 2>/dev/null)" ]]; then
     data_exists=true
     installation_found=true
   fi
@@ -4661,6 +5982,7 @@ check_existing_installation() {
     print_color "gray" "  • Start existing container: docker start payram"
   fi
   echo
+  if [[ "$UNATTENDED" == true ]]; then exit 1; fi   # nobody reads this: PayRam does not run
   exit 0
 }
 
@@ -4721,8 +6043,17 @@ main() {
         DEBUG=1
         shift
         ;;
+      --unattended)
+        UNATTENDED=true
+        ASSUME_YES=true
+        shift
+        ;;
       -y|--yes)
         ASSUME_YES=true
+        shift
+        ;;
+      --database-backed-up)
+        DATABASE_BACKED_UP=true
         shift
         ;;
       *)
@@ -4733,6 +6064,11 @@ main() {
     esac
   done
   
+  if [[ "$UNATTENDED" == true && "$testnet_mode" != true && "$mainnet_mode" != true && "$update_mode" != true ]]; then
+    log "ERROR" "--unattended needs --mainnet, --testnet or --update"
+    exit 1
+  fi
+
   # If no arguments were provided, show interactive menu
   if [[ $args_processed -eq 0 ]]; then
     show_interactive_menu
@@ -4840,6 +6176,8 @@ main() {
   log "INFO" "Network Mode: $NETWORK_TYPE"
   log "INFO" "Server Mode: $SERVER"
   log "INFO" "Database: $DB_HOST:$DB_PORT/$DB_NAME"
+  database_is_bundled || log "INFO" "Database TLS: ${POSTGRES_SSLMODE:-disable}"
+  warn_database_tls
   log "INFO" "SSL Path: ${SSL_CERT_PATH:-Not configured}"
   log "INFO" "Port Mapping: ${PRIMARY_PORT_MAPPING:-80:80}"
   echo
@@ -4859,7 +6197,9 @@ main() {
   print_color "gray" "  • Backup critical: the keys folder + database data"
   echo
   
-  read -e -p "Press [Enter] to deploy PayRam container..."
+  if [[ "$UNATTENDED" != true ]]; then
+    read -e -p "Press [Enter] to deploy PayRam container..."
+  fi
   
   # Step 7: Deploy container
   if deploy_payram_container; then
@@ -4867,6 +6207,11 @@ main() {
     
     log "SUCCESS" "PayRam installation completed successfully! 🎉"
     
+    # Not while the first start still sets up the database: the test pauses PayRam.
+    if [[ "${SSL_MODE:-}" == "letsencrypt" ]] && wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+      check_certificate_renewal "$DOMAIN_NAME"
+    fi
+
     # Display access URLs with both local and public options
     display_access_urls
 
@@ -4874,6 +6219,7 @@ main() {
     # so a failure ends the run non-zero, after the notices below.
     local updater_installed=true
     install_payram_updater || updater_installed=false
+  sync_updater_database_ca
 
     # Show firewall notice with AI prompt
     display_firewall_notice
