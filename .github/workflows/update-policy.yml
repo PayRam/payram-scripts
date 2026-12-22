@@ -1,0 +1,123 @@
+name: Update policy
+
+# updater-configs/upgrade-policy.json tells every server which releases exist
+# and which may install by themselves. Servers act on the signed copy only.
+#
+#   1. A change lands on develop (the core release commits it).
+#   2. "Sign" waits for approval (environment update-policy), signs it and
+#      commits upgrade-policy.json.sig next to it.
+#   3. The develop -> main PR then carries both, and "Check" refuses the PR
+#      when they do not belong together.
+#
+# To pull a release back: take its version out of releases and release_info,
+# set latest and dashboard_max back to the version before it, raise sequence by
+# one, and take the same path. Servers that have not installed it yet stop.
+# (Marking it "manual" would email every owner to install it.)
+#
+# The environment update-policy: the owner as required reviewer, deployments
+# from develop only, and the key as its secret, nowhere else.
+#
+# Rule for editing: never write ${{ ... }} inside a run script; use env.
+
+on:
+  push:
+    branches: [develop]
+    paths: ["updater-configs/upgrade-policy.json", "updater-configs/upgrade-policy.pub"]
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "updater-configs/upgrade-policy.*"
+      - ".github/scripts/*update-policy.sh"
+      - ".github/workflows/update-policy.yml"
+      - "tests/update_policy_test.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test the policy scripts
+        run: tests/update_policy_test.sh
+      # What the owner approves: read this before approving "Sign".
+      - name: Show what changes for servers
+        run: |
+          {
+            echo "## Changes to the update policy"
+            echo "Against what servers have now (main):"
+            echo '```diff'
+            git diff origin/main -- updater-configs/upgrade-policy.json | tail -n +5
+            echo '```'
+            echo "## Changes to the scripts and workflows that handle the key"
+            echo '```diff'
+            git diff origin/main -- .github updater-configs/upgrade-policy.pub
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the policy
+        env:
+          # Only a PR to main puts the file in front of servers. A manual run
+          # is the one the signing job starts on develop.
+          REQUIRE_SIGNATURE: ${{ github.base_ref == 'main' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          git show origin/main:updater-configs/upgrade-policy.json > "$RUNNER_TEMP/published.json"
+          .github/scripts/check-update-policy.sh updater-configs/upgrade-policy.json "$RUNNER_TEMP/published.json"
+
+  sign:
+    name: Sign
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    # The owner approves here; the key is a secret of this environment only.
+    environment: update-policy
+    permissions:
+      contents: write
+      actions: write
+    concurrency:
+      group: sign-update-policy
+      cancel-in-progress: true
+    steps:
+      # The pushed commit, not the branch: what was approved is what is signed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Sign
+        env:
+          UPDATE_POLICY_SIGNING_KEY: ${{ secrets.UPDATE_POLICY_SIGNING_KEY }}
+        run: |
+          if [ ! -s updater-configs/upgrade-policy.pub ]; then
+            echo "::warning::updater-configs/upgrade-policy.pub does not exist yet; nothing was signed."
+            exit 0
+          fi
+          .github/scripts/sign-update-policy.sh
+          REQUIRE_SIGNATURE=true .github/scripts/check-update-policy.sh updater-configs/upgrade-policy.json
+      - name: Commit the signature to develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s updater-configs/upgrade-policy.json.sig ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          cp updater-configs/upgrade-policy.json.sig "$RUNNER_TEMP/policy.sig"
+          cp updater-configs/upgrade-policy.json "$RUNNER_TEMP/policy.json"
+          git checkout --force -B develop origin/develop
+          git pull --ff-only origin develop
+          if ! cmp -s updater-configs/upgrade-policy.json "$RUNNER_TEMP/policy.json"; then
+            echo "::error::upgrade-policy.json changed on develop after this approval. Approve the newer run."
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/policy.sig" updater-configs/upgrade-policy.json.sig
+          git add updater-configs/upgrade-policy.json.sig
+          git diff --cached --quiet && { echo "Already signed."; exit 0; }
+          git commit -m "chore(release): sign upgrade-policy.json"
+          git push origin develop
+          # A push made with this token starts no workflow, so the check on the
+          # open PR to main is started by hand for the new commit.
+          gh workflow run update-policy.yml --ref develop

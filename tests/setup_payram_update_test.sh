@@ -2542,6 +2542,83 @@ test_only_an_older_droplet_is_converted() {
   run_setup "$ask" ""; expect_output normal
 }
 
+# A new install asks once whether releases may install by themselves, Enter
+# means yes, and nobody who cannot answer is switched on.
+test_auto_update_question() {
+  local ask='uname() { echo Linux; }; OS_FAMILY=debian; ask_auto_update; echo "AUTO_UPDATE=$AUTO_UPDATE"'
+  local answer want
+  while IFS='|' read -r answer want; do
+    new_case "auto-update-ask-${answer//[^a-z]/_}-$want"
+    run_setup "$ask" "$answer"
+    expect_rc 0
+    expect_output "AUTO_UPDATE=$want"
+  done <<'ANSWERS'
+\n|yes
+y\n|yes
+YES\n|yes
+n\n|no
+No\n|no
+maybe\nn\n|no
+|no
+ANSWERS
+  new_case auto-update-unattended
+  run_setup "UNATTENDED=true; ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
+  new_case auto-update-unattended-yes
+  PAYRAM_AUTO_UPDATE=yes run_setup "UNATTENDED=true; $ask" ""; expect_output "AUTO_UPDATE=yes"
+  new_case auto-update-assume-yes
+  run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=yes"
+  new_case auto-update-variable-no
+  PAYRAM_AUTO_UPDATE=No run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
+  new_case auto-update-variable-typo
+  PAYRAM_AUTO_UPDATE=never run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
+  new_case auto-update-macos
+  run_setup 'OS_FAMILY=macos; ask_auto_update; echo "AUTO_UPDATE=$AUTO_UPDATE"' ""; expect_output "AUTO_UPDATE=no"
+}
+
+# The answer reaches the updater; one that is older, or not running, is a note
+# and never a failed install.
+test_auto_update_is_turned_on() {
+  new_case auto-update-on
+  printf '#!/bin/bash\necho "$*" > "%s/updater-args"\n' "$CASE_DIR" > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
+  expect_rc 0
+  expect_output "Automatic updates are on"
+  if [[ "$(cat "$CASE_DIR/updater-args")" == "auto-update on" ]]; then pass; else fail "the updater was asked: $(cat "$CASE_DIR/updater-args")"; fi
+  rm "$CASE_DIR/updater-args"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; apply_auto_update' ""
+  expect_rc 0
+  if [[ "$(cat "$CASE_DIR/updater-args")" == "auto-update off" ]]; then pass; else fail "after a no the updater was asked: $(cat "$CASE_DIR/updater-args")"; fi
+
+  # The updater says what it is worth: "on" alone would be a false promise.
+  new_case auto-update-untrusted
+  printf '#!/bin/bash\nprintf "Automatic updates: on\\nStatus:            untrusted_policy\\n"\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
+  expect_rc 0
+  expect_output "nothing installs by itself yet"
+  expect_no_output "✅ Automatic updates are on"
+
+  new_case auto-update-no-is-not-lost
+  printf '#!/bin/bash\n[ "$2" = off ] && exit 1\necho "Automatic updates: on"\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; apply_auto_update' ""
+  expect_rc 0
+  expect_output "still on from an earlier install"
+
+  new_case auto-update-older-updater
+  printf '#!/bin/bash\necho "Unknown command: $1" >&2; exit 1\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
+  expect_rc 0
+  expect_output "sudo payram-updater auto-update on"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; apply_auto_update' ""
+  expect_rc 0
+}
+
+# An update of an existing install never asks and never changes the setting.
+test_update_never_touches_auto_update() {
+  local body
+  body="$(sed -n '/^update_payram_container() {/,/^}/p; /^install_updater_or_warn() {/,/^}/p' "$SETUP_SCRIPT")"
+  if grep -q 'auto_update' <<<"$body"; then fail "the update path touches automatic updates"; else pass; fi
+}
+
 # PayRam's own client has the last word on the database, before the working
 # container is touched: psql takes certificates PayRam refuses.
 test_update_asks_payrams_own_database_client() {
