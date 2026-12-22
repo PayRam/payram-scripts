@@ -151,7 +151,8 @@ case "${1:-}" in
     if [[ "$(last_arg "$@")" == check-database ]]; then
       env | grep -E '^(POSTGRES_SSLMODE|PGSSLROOTCERT)=.' | sort | tr '\n' ' ' > "$st/database-check-env"
       [[ -z "${FAKE_DATABASE_ACCEPTS+x}" || " $FAKE_DATABASE_ACCEPTS " == *" ${POSTGRES_SSLMODE:-prefer} "* ]] && exit 0
-      echo "check-database: failed to connect: x509: certificate relies on legacy Common Name field, use SANs instead" >&2
+      # As pgx says it: the reason comes on the lines after the first.
+      printf 'check-database: failed to connect to `user=payram database=payram`:\n\tdb.example.com:5432: tls error: x509: certificate relies on legacy Common Name field, use SANs instead\n' >&2
       exit 1
     fi
     if [[ -d "$ct" ]]; then
