@@ -101,12 +101,19 @@ PayRam already installed — nothing to compile, configure, or paste into a term
 
 Full walkthrough: **[DigitalOcean 1-Click deployment guide](https://docs.payram.com/deployment-guide/digitalocean-1-click)**
 
-Runs on Ubuntu 24.04 LTS. Marketplace listing: <https://marketplace.digitalocean.com/apps/payram>
+**Older droplet, no Update button?** Run `bash <(curl -fsSL https://payram.com/setup_payram.sh) --update` on it once, as root.
+
+Marketplace listing: <https://marketplace.digitalocean.com/apps/payram>
 
 ### Option 2: Direct Install (Recommended for existing servers)
 ```bash
 bash <(curl -fsSL https://payram.com/setup_payram.sh)
 ```
+
+**Without questions** (scripts, images): add `--mainnet --unattended` or `--testnet --unattended`.
+PayRam starts on HTTP port 80 with its built-in database, or with the external one in
+`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DATABASE`, `POSTGRES_USERNAME` and
+`POSTGRES_PASSWORD` (exported; with `sudo`, add `--preserve-env=` and their names).
 
 ### Option 3: One-Line with Arguments
 ```bash
@@ -202,8 +209,11 @@ The script automatically installs:
 ### SSL Certificate Options
 1. **Let's Encrypt** (Recommended)
    - Free SSL certificates
-   - Automatic renewal
+   - Automatic renewal: checked every day; PayRam pauses for a moment when it is due
    - Domain validation
+
+   Installed before 3.15? Run the installer with `--update` once: until then the
+   renewal cannot work and HTTPS ends after 90 days.
 
 2. **Custom Certificates**
    - Bring your own SSL certs
@@ -264,6 +274,16 @@ kept on every update (plain `sudo` drops the environment, so pass them with `env
 | `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.14); `0.0.0.0` restores the earlier all-interfaces behaviour. An install that publishes port 8080 and moves from before v3.14 to v3.14 or newer keeps `0.0.0.0` automatically (a notice says so); an install already on v3.14 is never changed. Set `127.0.0.1` (or drop the 8080 mapping) to close it |
 | `PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS` | Allow webhooks to private addresses |
 | `PAYRAM_GEO_LOOKUP_URL` | IP lookup service URL |
+| `POSTGRES_SSLMODE` | TLS of the database connection: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. Leave it unset and a new external database gets the strongest mode that connects, without a question: `verify-full` with a CA file (below), else `require` (always encrypted), and `prefer` only when the server offers no TLS, with a warning. Set it (advanced) and it is used as given, never weakened. The bundled database keeps `prefer` (it is reached inside the container only) and refuses a mode that needs TLS. An existing install keeps its saved value; an external database on `disable`, `allow` or `prefer` is warned about on every run |
+
+For `verify-full` (or `verify-ca`) with a database whose certificate comes from a
+private CA (RDS, Cloud SQL, DigitalOcean, Supabase), copy the CA certificate (PEM)
+to `~/.payram-core/tls/db-ca.crt` (the data folder, kept by every update). PayRam's
+connection, this installer's pre-update backup and the updater's backup all use it.
+Put it there before installing (or before `--update`). With the file and
+`require`, the certificate chain is checked too (`verify-ca`). The installer
+also adds one marked `PGSSLROOTCERT` line to `/etc/payram/updater.env`, so the
+updater's backups check the database the same way, with any updater version.
 
 ```bash
 sudo env PAYRAM_API_LISTEN=0.0.0.0 bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --update'

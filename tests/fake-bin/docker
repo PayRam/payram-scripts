@@ -69,12 +69,15 @@ case "${1:-}" in
     [[ -d "$st/previous" && ! -d "$ct" && "$2" == "payram-previous" ]] && { mv "$st/previous" "$ct"; exit 0; }
     echo "Error response from daemon: cannot rename $2 to $3" >&2; exit 1 ;;
   inspect)
+    if [[ "$(last_arg "$@")" == payram-next ]]; then echo "Error: No such object: payram-next" >&2; exit 1; fi
     [[ -d "$ct" ]] || { echo "Error: No such object: payram" >&2; exit 1; }
     fmt="$(format_arg "$@")"
     case "$fmt" in
       *Config.Image*) cat "$ct/image"; echo ;;
       *PortBindings*) cat "$ct/ports" 2>/dev/null ;;
       *Config.Env*) cat "$ct/env" 2>/dev/null ;;
+      *State.FinishedAt*) cat "$ct/finished" 2>/dev/null ;;
+      *State.Running*) if [[ -f "$ct/running" ]]; then echo true; else echo false; fi ;;
       "") echo "[{}]" ;;
     esac
     exit 0 ;;
@@ -146,6 +149,15 @@ case "${1:-}" in
     fi
     rm -rf "$ct"; exit 0 ;;
   run)
+    # `payram check-database` in a throwaway container of the new image: it takes the
+    # modes in FAKE_DATABASE_ACCEPTS (all, when unset).
+    if [[ "$(last_arg "$@")" == check-database ]]; then
+      env | grep -E '^(POSTGRES_SSLMODE|PGSSLROOTCERT)=.' | sort | tr '\n' ' ' > "$st/database-check-env"
+      [[ -z "${FAKE_DATABASE_ACCEPTS+x}" || " $FAKE_DATABASE_ACCEPTS " == *" ${POSTGRES_SSLMODE:-prefer} "* ]] && exit 0
+      # As pgx says it: the reason comes on the lines after the first.
+      printf 'check-database: failed to connect to `user=payram database=payram`:\n\tdb.example.com:5432: tls error: x509: certificate relies on legacy Common Name field, use SANs instead\n' >&2
+      exit 1
+    fi
     if [[ -d "$ct" ]]; then
       echo "docker: Error response from daemon: Conflict. The container name \"/payram\" is already in use." >&2
       exit 125
@@ -207,6 +219,16 @@ case "${1:-}" in
         echo '{"ok":true}'
         exit "$rc" ;;
     esac
+    # A psql probe in the container: the case's stand-in psql, with the -e settings.
+    if [[ " $* " == *" sh -c "*psql* ]]; then
+      [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
+      probe_env=(); prev_arg=""
+      for a in "$@"; do
+        if [[ "$prev_arg" == "-e" && "$a" == *=* ]]; then probe_env+=("$a"); fi
+        prev_arg="$a"
+      done
+      exec env ${probe_env[@]+"${probe_env[@]}"} psql
+    fi
     if [[ " $* " == *" sh -c "*pg_dump* ]]; then
       [[ -z "${FAKE_DUMP_FAIL:-}" ]] || { echo "pg_dump: error: canceling statement due to lock timeout" >&2; exit 1; }
       echo "the dump"; exit 0
