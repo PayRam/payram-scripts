@@ -96,7 +96,7 @@ case_undo() {
   on "docker tag payramapp/payram:$NEW_VERSION$ARCH payramapp/payram:latest"
   refuse_docker_run; sed_wait='sed -i "s/^HEALTH_WAIT_MINUTES=10/HEALTH_WAIT_MINUTES=3/" /root/setup_payram.sh'; on "$sed_wait"
   # The old service itself uses "docker run": allow it again once the undo starts.
-  on 'while ! grep -qs "Putting this droplet back" /root/undo.log; do sleep 0.2; done; rm -f /usr/local/sbin/docker' &
+  on 'while ! grep -qs "Putting this droplet back" /root/undo.log; do sleep 0.2; done; ln -sf /usr/bin/docker /usr/local/sbin/docker' &
   on 'cd /root; bash setup_payram.sh --update --yes </dev/null 2>&1 | tee /root/undo.log; exit ${PIPESTATUS[0]}' > "$WORK/$CASE.log" 2>&1; code=$?; wait $!
   check "it did try" said "Putting this droplet back"; is_as_before
 }

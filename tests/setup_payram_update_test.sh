@@ -2191,7 +2191,14 @@ test_way_back_with_the_data_on_another_disk() {
   FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
   expect_back_on_312
   expect_db "my payments"
-  if find "$HOME_DIR/.payram-backups"/*/data-of-failed-version -mindepth 1 | grep -q .; then fail "the failed version's data moved to the backup's disk"; else pass; fi
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
+  if [[ -d "$HOME_DIR/.payram-backups/$(basename "$(ls -d "$HOME_DIR/.payram-backups"/*/ | tail -1)")/data/db/postgres" ]]; then pass; else fail "the backup was moved, not copied"; fi
+
+  # No room for what the failed version wrote: that goes, the data comes back.
+  new_update_case back-other-disk-full
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; docker() { if [[ "$1" == run ]]; then export FAKE_DF_FREE_KB=10; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
 }
 
 # HTTPS is configured but its certificate files are gone: PayRam serves HTTP, and
@@ -2230,6 +2237,12 @@ test_update_tries_a_saved_password_that_differs() {
   expect_rc 1
   expect_output "the saved one does not work"
   expect_not_called '^docker (stop|rm|run|rename)'
+
+  external_case saved-host-wrong require
+  printf 'POSTGRES_HOST=other.example.com\nPOSTGRES_PASSWORD=test-db-password\n' > "$STATE/container/env"; fake_psql none
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "the saved one does not work"
 
   external_case saved-password-changed require
   echo "POSTGRES_PASSWORD=the-old-one" >> "$STATE/container/env"
