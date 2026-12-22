@@ -21,9 +21,7 @@ fi
 # What payram-updater needs to read (internal/policy/release_info.go). A
 # release without a usable entry is never installed by itself, so a mistake is
 # safe, but the merchant would see no notes: catch it here.
-while IFS= read -r line; do
-  [ -n "$line" ] && problem "$line"
-done < <(jq -r '
+problems="$(jq -r '
   def text: type == "string" and (gsub("\\s"; "") | length) > 0;
   (.latest // "") as $latest
   | (if (.releases | type) == "array" and (.releases | index($latest)) != null then empty
@@ -32,6 +30,7 @@ done < <(jq -r '
      else "sequence must be a whole number above 0; it goes up with every change." end),
     (if (.release_info | type) != "object" then "release_info is missing."
      elif (.release_info[$latest] | type) != "object" then "release_info has no entry for \($latest), the newest release."
+     elif (.release_info | any(.[]; type != "object")) then "release_info has an entry that is not an object."
      else (.release_info | to_entries[] | .key as $v | .value
        | (if .auto_update == "allowed" or .auto_update == "manual" then empty
           else "release_info \($v): auto_update must be \"allowed\" or \"manual\"." end),
@@ -44,7 +43,10 @@ done < <(jq -r '
          (if .published_at == null or (.published_at | type == "string" and test("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$")) then empty
           else "release_info \($v): published_at must look like 2027-01-20T10:00:00Z." end))
      end)
-' "$policy")
+' "$policy")" || problem "It could not be checked: a value has a type this check does not expect."
+while IFS= read -r line; do
+  [ -n "$line" ] && problem "$line"
+done <<<"$problems"
 
 if [ -n "$previous" ] && [ -s "$previous" ] && ! cmp -s "$policy" "$previous"; then
   now="$(jq -r '.sequence // 0 | tonumber? // 0' "$policy")"

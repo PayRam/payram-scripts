@@ -5134,7 +5134,8 @@ ask_auto_update() {
     yes|y|true|on|1) AUTO_UPDATE=yes; return 0 ;;
     no|n|false|off|0) return 0 ;;
     "") ;;
-    *) log "WARN" "PAYRAM_AUTO_UPDATE is \"$PAYRAM_AUTO_UPDATE\"; use yes or no" ;;
+    # Someone tried to answer: never guess yes.
+    *) log "WARN" "PAYRAM_AUTO_UPDATE is \"$PAYRAM_AUTO_UPDATE\"; use yes or no. Automatic updates stay off"; return 0 ;;
   esac
   if [[ "$UNATTENDED" == true ]]; then return 0; fi
   if [[ "$ASSUME_YES" == true ]]; then AUTO_UPDATE=yes; return 0; fi
@@ -5155,11 +5156,17 @@ ask_auto_update() {
   done
 }
 
-# turn_on_auto_update: gives the installed updater the answer. PayRam already
-# runs, so a failure is a note, never a failed install.
-turn_on_auto_update() {
-  if [[ "${AUTO_UPDATE:-no}" != yes ]]; then return 0; fi
-  if "${UPDATER_BIN:-/usr/local/bin/payram-updater}" auto-update on >/dev/null 2>&1; then
+# apply_auto_update: gives the installed updater the answer. PayRam already
+# runs, so a failure is a note, never a failed install. "no" is passed on too:
+# the updater's settings can be left from an earlier install on this server. An
+# older updater does not know the command, and there it is off anyway.
+apply_auto_update() {
+  local updater="${UPDATER_BIN:-/usr/local/bin/payram-updater}"
+  if [[ "${AUTO_UPDATE:-no}" != yes ]]; then
+    "$updater" auto-update off >/dev/null 2>&1 || true
+    return 0
+  fi
+  if "$updater" auto-update on >/dev/null 2>&1; then
     print_color "green" "   ✅ Automatic updates are on"
   else
     log "WARN" "Automatic updates could not be turned on. Turn them on in the dashboard under Settings, or run: sudo payram-updater auto-update on"
@@ -5872,7 +5879,7 @@ main() {
     local updater_installed=true
     install_payram_updater || updater_installed=false
     sync_updater_database_ca
-    if [[ "$updater_installed" == true ]]; then turn_on_auto_update; fi
+    if [[ "$updater_installed" == true ]]; then apply_auto_update; fi
 
     # Show firewall notice with AI prompt
     display_firewall_notice

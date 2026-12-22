@@ -2270,29 +2270,33 @@ ANSWERS
   run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=yes"
   new_case auto-update-variable-no
   PAYRAM_AUTO_UPDATE=No run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
+  new_case auto-update-variable-typo
+  PAYRAM_AUTO_UPDATE=never run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
   new_case auto-update-macos
   run_setup 'OS_FAMILY=macos; ask_auto_update; echo "AUTO_UPDATE=$AUTO_UPDATE"' ""; expect_output "AUTO_UPDATE=no"
 }
 
 # The answer reaches the updater; one that is older, or not running, is a note
-# and never a failed install. "no" runs nothing.
+# and never a failed install.
 test_auto_update_is_turned_on() {
   new_case auto-update-on
   printf '#!/bin/bash\necho "$*" > "%s/updater-args"\n' "$CASE_DIR" > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
-  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; turn_on_auto_update' ""
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
   expect_rc 0
   expect_output "Automatic updates are on"
   if [[ "$(cat "$CASE_DIR/updater-args")" == "auto-update on" ]]; then pass; else fail "the updater was asked: $(cat "$CASE_DIR/updater-args")"; fi
   rm "$CASE_DIR/updater-args"
-  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; turn_on_auto_update' ""
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; apply_auto_update' ""
   expect_rc 0
-  if [[ -e "$CASE_DIR/updater-args" ]]; then fail "the updater was asked after a no"; else pass; fi
+  if [[ "$(cat "$CASE_DIR/updater-args")" == "auto-update off" ]]; then pass; else fail "after a no the updater was asked: $(cat "$CASE_DIR/updater-args")"; fi
 
   new_case auto-update-older-updater
   printf '#!/bin/bash\necho "Unknown command: $1" >&2; exit 1\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
-  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; turn_on_auto_update' ""
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
   expect_rc 0
   expect_output "sudo payram-updater auto-update on"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; apply_auto_update' ""
+  expect_rc 0
 }
 
 # An update of an existing install never asks and never changes the setting.

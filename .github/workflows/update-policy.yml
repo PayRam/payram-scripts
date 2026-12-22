@@ -17,7 +17,7 @@ name: Update policy
 on:
   push:
     branches: [develop]
-    paths: ["updater-configs/upgrade-policy.json"]
+    paths: ["updater-configs/upgrade-policy.json", "updater-configs/upgrade-policy.pub"]
   pull_request:
     branches: [main, develop]
     paths:
