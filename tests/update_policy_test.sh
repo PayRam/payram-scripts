@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests .github/scripts/{sign,check}-update-policy.sh with throwaway keys.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 failures=0
