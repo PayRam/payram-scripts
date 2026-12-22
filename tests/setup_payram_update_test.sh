@@ -2194,6 +2194,14 @@ test_way_back_with_the_data_on_another_disk() {
   if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
   if [[ -d "$HOME_DIR/.payram-backups/$(basename "$(ls -d "$HOME_DIR/.payram-backups"/*/ | tail -1)")/data/db/postgres" ]]; then pass; else fail "the backup was moved, not copied"; fi
 
+  # The database folder is a link to that disk.
+  new_update_case back-linked-disk
+  mv "$HOME_DIR/.payram-core/db/postgres" "$CASE_DIR/disk"; ln -s "$CASE_DIR/disk" "$HOME_DIR/.payram-core/db/postgres"
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
+
   # No room for what the failed version wrote: that goes, the data comes back.
   new_update_case back-other-disk-full
   FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; docker() { if [[ "$1" == run ]]; then export FAKE_DF_FREE_KB=10; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
@@ -2281,6 +2289,26 @@ test_undo_never_starts_on_half_restored_data() {
   run_update "y\n1\n\n" 3.14.0
   expect_rc 1
   expect_not_called '^docker run'
+}
+
+# Nor does the HTTPS menu start PayRam on it.
+test_https_menu_refuses_half_restored_data() {
+  new_update_case ssl-half-restored
+  echo /somewhere > "$HOME_DIR/.payraminfo/.putting-data-back"
+  run_setup 'get_payram_directories; load_configuration; reconfigure_container' ""
+  expect_rc 1
+  expect_not_called '^docker (stop|rm|run|start)'
+}
+
+# Reset shows what it deletes and does nothing without the word.
+test_reset_asks_first() {
+  new_update_case reset-no
+  run_setup 'reset_payram_environment || true' "no\nno\n"
+  expect_output "permanently delete ALL PayRam data"
+  expect_output ".payram-backups"
+  expect_no_output "unbound variable"
+  expect_not_called '^docker (stop|rm)'
+  expect_db "my payments"
 }
 
 # No cron is a warning, never the end of an install.

@@ -3743,8 +3743,9 @@ put_folder_back() {
   if [[ -d "$folder" ]] && { mountpoint -q "$folder" 2>/dev/null || [[ "$(disk_of "$folder")" != "$(disk_of "$UPDATE_BACKUP_DIR")" ]]; }; then
     # On a disk of its own a folder cannot be moved, only emptied and filled. The
     # backup is whole; without room for what the failed version left, that goes.
-    if (( $(df -Pk "$UPDATE_BACKUP_DIR" | awk 'NR==2 {print $4}') > $(du -sk "$folder" | cut -f1) + 1024 * 1024 )); then
-      cp -a "$folder" "$left" || log "WARN" "What the failed version wrote could not be kept"
+    # ("/.": the folder can be a link to that disk.)
+    if (( $(df -Pk "$UPDATE_BACKUP_DIR" | awk 'NR==2 {print $4}') > $(du -sk "$folder/." | cut -f1) + 1024 * 1024 )); then
+      { mkdir -p "$left" && cp -a "$folder/." "$left/"; } || log "WARN" "What the failed version wrote could not be kept"
     fi
     find "$folder/" -mindepth 1 -delete && cp -a "$copy/." "$folder/"
   else
@@ -4255,6 +4256,14 @@ check_database_with_new_image() {
   return 1
 }
 
+# An earlier way back stopped half way (power loss, full disk): the database or
+# the key may be missing here, and a start would make new ones.
+refuse_half_restored_data() {
+  [[ -f "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER" ]] || return 0
+  log "ERROR" "An earlier update stopped while it was putting PayRam's data back. Nothing is lost: the data is in $(cat "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"). Nothing was changed; please contact PayRam support."
+  return 1
+}
+
 deploy_payram_container_update() {
   local is_same_version="${1:-false}"
   local image="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
@@ -4267,12 +4276,7 @@ deploy_payram_container_update() {
     running_ref="$(detect_container_image)"
   fi
 
-  # An earlier way back stopped half way (power loss, full disk): the database or
-  # the key may be missing here, and a start would make new ones.
-  if [[ -f "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER" ]]; then
-    log "ERROR" "An earlier update stopped while it was putting PayRam's data back. Nothing is lost: the data is in $(cat "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"). Nothing was changed; please contact PayRam support."
-    return 1
-  fi
+  refuse_half_restored_data || return 1
 
   # The data was encrypted with the key PayRam runs with: never make a new one here.
   AES_KEY="${AES_KEY:-$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")}"
@@ -4431,6 +4435,7 @@ deploy_payram_container_update() {
 # Recreate PayRam container with updated env — data is NEVER deleted (no docker rm -v)
 reconfigure_container() {
   log "INFO" "Recreating PayRam container with updated configuration..."
+  refuse_half_restored_data || return 1
   hold_updater_lock || return 1
 
   # Save the install key to keys/install.key before anything is stopped.
@@ -4832,6 +4837,7 @@ configure_ssl_update() {
 
 # Environment reset
 reset_payram_environment() {
+  get_payram_directories
   print_color "red" "🚨 CRITICAL WARNING: Complete PayRam Environment Reset"
   echo
   print_color "yellow" "This will permanently delete ALL PayRam data including:"
@@ -4851,8 +4857,7 @@ reset_payram_environment() {
   print_color "red" "  • This action CANNOT be undone - backup first!"
   echo
   
-  # Get directories to show what will be deleted
-  get_payram_directories
+  # Show what will be deleted
   
   print_color "blue" "📋 DETAILED REMOVAL PREVIEW:"
   echo
@@ -5876,10 +5881,10 @@ check_existing_installation() {
   fi
   
   # Check for data directories
-  # Not for the keys folder or the database's CA certificate alone: those are
-  # there before PayRam first ran (an install whose download failed, or a
-  # certificate copied there first, as the README says).
-  if [[ -n "$(find "$PAYRAM_CORE_DIR" -mindepth 1 -maxdepth 1 ! -name keys ! -name tls 2>/dev/null)" ]]; then
+  # Not for the keys folder, an empty log folder or the database's CA certificate
+  # alone: those are there before PayRam first ran (an install that was ended, or
+  # a certificate copied there first, as the README says).
+  if [[ -n "$(find "$PAYRAM_CORE_DIR" -mindepth 1 -maxdepth 1 ! -name keys ! -name tls ! \( -name log -empty \) 2>/dev/null)" ]]; then
     data_exists=true
     installation_found=true
   fi
