@@ -19,7 +19,8 @@ bash setup_payram.sh --mainnet --unattended --tag=3.13.0 </dev/null > install.lo
 check "the installer succeeds" test "$code" = 0; [ "$code" = 0 ] || tail_log install.log
 check "PayRam is healthy" healthy
 check "the updater service runs" systemctl is-active --quiet payram-updater
-install_key="$(cat /root/.payram-core/keys/install.key)"
+home="$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)"
+install_key="$(cat "$home/.payram-core/keys/install.key")"
 check "there is an install key" test "${#install_key}" = 64
 check "it is not in the output" bash -c "! grep -qF $install_key install.log"
 query "create table marker(id int); insert into marker values (42)" >/dev/null
@@ -66,4 +67,15 @@ check "the menu shows" grep -qi "update" ghostty.log
 step "after Docker restarts"
 systemctl restart docker
 check "PayRam comes back" healthy_https
+
+step "reset"
+printf 'DELETE\n' | bash setup_payram.sh --reset > reset.log 2>&1; code=$?
+check "it succeeds" test "$code" = 0; [ "$code" = 0 ] || tail_log reset.log
+check "PayRam, its data and its settings are gone" bash -c "! docker inspect payram && [ ! -e $home/.payram-core ] && [ ! -e $home/.payraminfo ]"
+check "the backups are kept, and it says so" bash -c "[ -d $home/.payram-backups ] && grep -q 'Kept: the backups' reset.log || [ ! -d $home/.payram-backups ]"
+step "a new install after it"
+bash setup_payram.sh --mainnet --unattended --tag=3.14.0 </dev/null > again.log 2>&1; code=$?
+check "it succeeds" test "$code" = 0; [ "$code" = 0 ] || tail_log again.log
+check "PayRam is healthy" healthy
+check "on 3.14.0" version_is 3.14.0
 exit "$failed"
