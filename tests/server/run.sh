@@ -19,7 +19,9 @@ bash setup_payram.sh --mainnet --unattended --tag=3.13.0 </dev/null > install.lo
 check "the installer succeeds" test "$code" = 0; [ "$code" = 0 ] || tail_log install.log
 check "PayRam is healthy" healthy
 check "the updater service runs" systemctl is-active --quiet payram-updater
-check "no secret is in the output" bash -c "! grep -q \"\$(cat /root/.payram-core/keys/install.key 2>/dev/null || sed -n 's/^AES_KEY=\"\\(.*\\)\"/\\1/p' /root/.payraminfo/config.env)\" install.log"
+install_key="$(cat /root/.payram-core/keys/install.key)"
+check "there is an install key" test "${#install_key}" = 64
+check "it is not in the output" bash -c "! grep -qF $install_key install.log"
 query "create table marker(id int); insert into marker values (42)" >/dev/null
 
 step "the dashboard's update to 3.14.0, by the released updater"
