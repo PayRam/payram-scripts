@@ -1850,6 +1850,29 @@ wait_for_port_80() {
   return 0
 }
 
+# payram-updater holds this lock while it changes PayRam (so does a renewal), and
+# refuses an update while someone else holds it. Without it, an update that starts
+# by itself and this script would delete each other's way back. Kept (file 9)
+# until it is released or this script ends.
+hold_updater_lock() {
+  local dir tries=36
+  dir="$(sed -n 's/^STATE_DIR=//p' "$UPDATER_ENV_FILE" 2>/dev/null | tail -n 1 | tr -d "\"'")"
+  dir="${dir:-/var/lib/payram-updater}"
+  if [[ ! -d "$dir" ]] || ! command -v flock >/dev/null 2>&1; then return 0; fi
+  exec 9>>"$dir/container.lock"
+  until flock -n 9; do
+    if (( tries == 36 )); then log "INFO" "PayRam is being updated, or its certificate renewed, right now. Waiting until that is done..."; fi
+    tries=$((tries - 1))
+    if (( tries == 0 )); then
+      exec 9>&-
+      log "ERROR" "PayRam is still being updated. Nothing was changed; run this again when that is done (see: payram-updater status)."
+      return 1
+    fi
+    sleep 5
+  done
+}
+release_updater_lock() { exec 9>&-; }
+
 # Every stop for an update or a new configuration goes through here. A renewal
 # that has PayRam stopped just now would start it again in the middle of it,
 # onto files that are being copied.
@@ -1946,6 +1969,7 @@ EOF
 # be on the day. (Before, this ran while PayRam was stopped and always passed.)
 check_certificate_renewal() {
   local domain="$1"
+  release_updater_lock   # the renewal takes it itself
   log "INFO" "Testing the automatic renewal of the certificate. PayRam pauses for a moment..."
   if "$CERTIFICATE_SCRIPT" renew "$domain" --dry-run; then
     if cron_runs; then
@@ -1991,6 +2015,7 @@ repair_certificate_renewal() {
   fi
   setup_certbot_renewal "$domain" || scheduled=false
 
+  release_updater_lock   # the renewal takes it itself
   # Never pause a PayRam that is still starting: it may be migrating its database.
   if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
     log "WARN" "PayRam does not answer yet, so the renewal of the certificate for $domain was not tested"
@@ -3739,7 +3764,7 @@ DROPLET_UNIT="/etc/systemd/system/payram.service"
 DROPLET_CONTAINER="payram-mainnet"
 DROPLET_DATA_DIR="/root/payram"
 # The service file last: without it this is no longer an older droplet.
-DROPLET_FILES=(/opt/payram/welcome.sh /etc/update-motd.d/99-image-readme
+DROPLET_FILES=(/var/lib/cloud/scripts/per-instance/001-payram-first-boot.sh /opt/payram/welcome.sh /etc/update-motd.d/99-image-readme
   /usr/local/bin/payram-{logs,provision-secrets,status,use-external-db,wait-for-db} "$DROPLET_UNIT")
 DROPLET_MARKER=".droplet-conversion"   # in PAYRAM_INFO_DIR from before the first change until the last
 DROPLET_CONVERSION=""       # "running" while undo_droplet_conversion has something to put back
@@ -3968,6 +3993,7 @@ update_payram_container() {
   if is_older_droplet; then
     convert_older_droplet || return 1
   fi
+  hold_updater_lock || return 1
   if ! load_configuration; then
     log "ERROR" "Cannot update - no existing configuration found"
     log "INFO" "Please run initial setup first (without --update flag)"
@@ -4250,6 +4276,7 @@ deploy_payram_container_update() {
 # Recreate PayRam container with updated env — data is NEVER deleted (no docker rm -v)
 reconfigure_container() {
   log "INFO" "Recreating PayRam container with updated configuration..."
+  hold_updater_lock || return 1
 
   # Save the install key to keys/install.key before anything is stopped.
   persist_install_key || return 1

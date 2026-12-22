@@ -88,7 +88,7 @@ on 'docker start payram' >/dev/null
 echo "--- a renewal and an update at the same time"
 ends_in "$A" 5; before="$(served)"
 on "(payram-certificate renew $A >/dev/null 2>&1 &); for i in \$(seq 100); do [ -e /var/lib/payram-certificate.stopped ] && break; sleep 0.1; done; cd /root; docker tag payramapp/payram:$TAG payramapp/payram:0.0.1; sed -i 's/^validate_docker_tag() {/validate_docker_tag() { return 0; }\nvalidate_docker_tag_hub() {/; s/^pull_payram_image() {/pull_payram_image() { return 0; }\npull_payram_image_hub() {/' setup.sh; bash setup.sh --update --tag=0.0.1 --unattended </dev/null" > "$WORK/both.log" 2>&1
-check "the update waited for the renewal" grep -q "Waiting for the renewal" "$WORK/both.log"
+check "the update waited for the renewal" grep -q "Waiting until that is done" "$WORK/both.log"
 check "and succeeded" grep -q "container updated successfully" "$WORK/both.log"
 check "with the new certificate" serves_new "$before"
 check "its copy of the database is of a stopped PayRam" on '[ ! -e "$(ls -d /root/.payram-backups/*/ | tail -1)data/db/postgres/postmaster.pid" ]'

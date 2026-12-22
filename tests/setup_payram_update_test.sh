@@ -2202,6 +2202,29 @@ test_new_install_goes_on_without_cron() {
   expect_output "went on with /etc/letsencrypt/live/pay.example.com"
 }
 
+# The updater and this script never change PayRam at the same time.
+test_update_and_updater_never_overlap() {
+  command -v flock >/dev/null 2>&1 || return 0   # macOS: no updater service there
+  local setup='UPDATER_ENV_FILE="$2/updater.env"; tcp_check() { :; };'
+  new_update_case updater-busy
+  mkdir "$CASE_DIR/state"; echo "STATE_DIR=$CASE_DIR/state" > "$CASE_DIR/updater.env"
+  (flock 9; sleep 20) 9>>"$CASE_DIR/state/container.lock" &
+  local holder=$!; sleep 1
+  run_setup "${setup//\$2/$CASE_DIR}"' update_payram_container' "1\n\n" 3.14.0
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  expect_rc 1
+  expect_output "still being updated. Nothing was changed"
+  expect_not_called '^docker (stop|rm|run)'
+
+  new_update_case updater-idle
+  mkdir "$CASE_DIR/state"; echo "STATE_DIR=$CASE_DIR/state" > "$CASE_DIR/updater.env"
+  run_setup "${setup//\$2/$CASE_DIR}"' docker() { if [[ "$1" == stop ]]; then if flock -n '"$CASE_DIR"'/state/container.lock true; then echo "NOT HELD" >&2; else echo "held at the stop" >&2; fi; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_output "held at the stop"
+  expect_no_output "NOT HELD"
+  if flock -n "$CASE_DIR/state/container.lock" true; then pass; else fail "the lock is still held"; fi
+}
+
 # The new version cannot even be started: back at once, not after ten minutes.
 test_update_goes_back_at_once_when_the_start_fails() {
   new_update_case start-refused
