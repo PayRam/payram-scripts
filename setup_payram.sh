@@ -794,6 +794,7 @@ check_disk_space_requirements() {
       echo
       print_color "blue" "💡 Note: You can increase disk space after installation if needed."
       echo
+      if [[ "${UNATTENDED:-false}" == true ]]; then return 1; fi
       
       while true; do
         print_color "yellow" "Do you want to continue anyway? (y/N): "
@@ -952,6 +953,15 @@ configure_database() {
   print_color "gray" "   • Best for: Testing, development, and small-scale usage"
   echo
   
+  if [[ "$UNATTENDED" == true ]]; then
+    if ! is_loopback_host "${POSTGRES_HOST:-localhost}"; then
+      use_database_from_environment
+    else
+      configure_internal_database
+    fi
+    return
+  fi
+
   while true; do
     read -e -p "Select option (1-2): " choice
     case $choice in
@@ -968,6 +978,26 @@ configure_database() {
         ;;
     esac
   done
+}
+
+# --unattended with POSTGRES_HOST set: the external database named by the environment.
+use_database_from_environment() {
+  local name
+  for name in POSTGRES_DATABASE POSTGRES_USERNAME POSTGRES_PASSWORD; do
+    if [[ -z "${!name:-}" ]]; then
+      log "ERROR" "POSTGRES_HOST is set, so $name must be set too"
+      exit 1
+    fi
+  done
+  DB_HOST="$POSTGRES_HOST"
+  DB_PORT="${POSTGRES_PORT:-5432}"
+  DB_NAME="$POSTGRES_DATABASE"
+  DB_USER="$POSTGRES_USERNAME"
+  DB_PASSWORD="$POSTGRES_PASSWORD"
+  if ! select_database_tls; then
+    log "ERROR" "Cannot connect to the database at $DB_HOST:$DB_PORT: ${DB_TEST_ERROR:-no answer}"
+    exit 1
+  fi
 }
 
 configure_external_database() {
@@ -1400,6 +1430,11 @@ configure_ssl() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     print_color "yellow" "⚠️  SSL configuration is not supported on macOS — skipping."
     print_color "gray" "   PayRam will run on HTTP (port 80) for local testing."
+    SSL_CERT_PATH=""
+    return 0
+  fi
+  if [[ "$UNATTENDED" == true ]]; then
+    log "INFO" "Starting on HTTP (port 80). Add a certificate later: run this script without options and choose 5"
     SSL_CERT_PATH=""
     return 0
   fi
@@ -1909,8 +1944,9 @@ BUNDLED_DB_DUMP_COMMAND="docker exec -u postgres payram pg_dump -d payram"
 
 # True when the database is the PostgreSQL inside the PayRam container.
 database_is_bundled() {
-  [[ "${DB_HOST:-localhost}" == "localhost" || "${DB_HOST:-}" == "127.0.0.1" ]]
+  is_loopback_host "${DB_HOST:-localhost}"
 }
+is_loopback_host() { [[ "$1" == localhost || "$1" == 127.0.0.1 ]]; }
 
 # print_database_backup_hint [OUTPUT_FILE] [stopped]: one hint line. "stopped" is
 # the form for a container that is not running.
@@ -1943,6 +1979,8 @@ INSTALL_KEY_FILE_NAME="install.key"
 # --yes: answer the optional questions with their default (yes), and take the
 # target version in an update without asking.
 ASSUME_YES=false
+# --unattended: install without questions (implies --yes).
+UNATTENDED=false
 INSTALL_KEY_MARKER_NAME=".install-key-in-file"
 
 # True once the container has stored the install key itself.
@@ -2294,6 +2332,12 @@ offer_old_key_file_removal() {
 
 # Install key generation for hot wallet encryption
 generate_aes_key() {
+  AES_KEY="$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")"
+  if [[ -n "$AES_KEY" ]]; then
+    log "INFO" "Using the install key that is already in $PAYRAM_CORE_DIR/keys"
+    return 0
+  fi
+
   echo
   print_color "bold" "🔐 Hot Wallet Encryption Setup"
   print_color "yellow" "PayRam follows a 'minimal key storage' security philosophy:"
@@ -2315,7 +2359,9 @@ generate_aes_key() {
   print_color "red" "  • Regular withdrawal of excess funds to cold wallet"
   echo
   
-  read -e -p "Press [Enter] to generate AES-256 encryption key for hot wallet..."
+  if [[ "$UNATTENDED" != true ]]; then
+    read -e -p "Press [Enter] to generate AES-256 encryption key for hot wallet..."
+  fi
   
   print_color "cyan" "🔮 Generating your encryption key..."
   print_color "yellow" "⚡ Using OpenSSL's cryptographic random number generator..."
@@ -2393,13 +2439,13 @@ unset _name
 # Echo the value of NAME from the existing container's environment (nothing
 # when there is no container or it has no such variable).
 detect_container_env_value() {
-  local name="$1" line
-  payram_container_exists || return 0
+  local name="$1" container="${2:-payram}" line
+  payram_container_exists "$container" || return 0
   while IFS= read -r line; do
     case "$line" in
       "$name="*) printf '%s' "${line#*=}"; return 0 ;;
     esac
-  done < <(docker inspect --type container payram --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null)
+  done < <(docker inspect --type container "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null)
   return 0
 }
 
@@ -2467,6 +2513,11 @@ resolve_passthrough_env() {
 }
 
 # Configuration file management
+# VALUE as it stands between double quotes in config.env, which every run reads
+# as shell code: a database password may hold any of these characters, and a
+# value read from a container must never become a command.
+config_value() { printf '%s' "$1" | sed 's/[\\"$`]/\\&/g'; }
+
 save_configuration() {
   local config_file="$PAYRAM_INFO_DIR/config.env"
   
@@ -2486,54 +2537,56 @@ save_configuration() {
     saved_install_key="${AES_KEY:-}"
   fi
   umask 077
-  cat > "$config_file" << EOL
+  cat > "$config_file.partial" << EOL || return 1
 # PayRam Configuration - Generated $(date)
 # Do not edit manually unless you know what you are doing
 
 # Container Configuration
-IMAGE_TAG="${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
-NETWORK_TYPE="${NETWORK_TYPE:-mainnet}"
-SERVER="${SERVER:-PRODUCTION}"
+IMAGE_TAG="$(config_value "${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}")"
+NETWORK_TYPE="$(config_value "${NETWORK_TYPE:-mainnet}")"
+SERVER="$(config_value "${SERVER:-PRODUCTION}")"
 # Install key: kept here only until it is saved in
 # $PAYRAM_CORE_DIR/keys/install.key (the keys folder; back it up).
-AES_KEY="$saved_install_key"
+AES_KEY="$(config_value "$saved_install_key")"
 
 # Optional container settings (empty = PayRam default)
-PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS="${PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS:-}"
-PAYRAM_GEO_LOOKUP_URL="${PAYRAM_GEO_LOOKUP_URL:-}"
-PAYRAM_API_LISTEN="${PAYRAM_API_LISTEN:-}"
+PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS="$(config_value "${PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS:-}")"
+PAYRAM_GEO_LOOKUP_URL="$(config_value "${PAYRAM_GEO_LOOKUP_URL:-}")"
+PAYRAM_API_LISTEN="$(config_value "${PAYRAM_API_LISTEN:-}")"
 
 # Published host ports retained across updates (space-separated
 # host:container[/proto] tokens). Set from the install-time port mapping;
 # extra ports detected on an existing container are preserved here forever.
 # Empty means publish no ports (the container only ever published the
 # database port).
-RETAINED_PORTS="${RETAINED_PORTS-${PRIMARY_PORT_MAPPING:-80:80}}"
+RETAINED_PORTS="$(config_value "${RETAINED_PORTS-${PRIMARY_PORT_MAPPING:-80:80}}")"
 
 # Database Configuration
-DB_HOST="${DB_HOST:-localhost}"
-DB_PORT="${DB_PORT:-5432}"
-DB_NAME="${DB_NAME:-payram}"
-DB_USER="${DB_USER:-payram}"
-DB_PASSWORD="${DB_PASSWORD:-}"
-POSTGRES_SSLMODE="${POSTGRES_SSLMODE:-prefer}"
+DB_HOST="$(config_value "${DB_HOST:-localhost}")"
+DB_PORT="$(config_value "${DB_PORT:-5432}")"
+DB_NAME="$(config_value "${DB_NAME:-payram}")"
+DB_USER="$(config_value "${DB_USER:-payram}")"
+DB_PASSWORD="$(config_value "${DB_PASSWORD:-}")"
+POSTGRES_SSLMODE="$(config_value "${POSTGRES_SSLMODE:-prefer}")"
 
 # SSL Configuration
-SSL_CERT_PATH="${SSL_CERT_PATH:-}"
-SSL_MODE="${SSL_MODE:-}"
+SSL_CERT_PATH="$(config_value "${SSL_CERT_PATH:-}")"
+SSL_MODE="$(config_value "${SSL_MODE:-}")"
 
 # System Information
-OS_FAMILY="$OS_FAMILY"
-OS_DISTRO="$OS_DISTRO"
-ORIGINAL_USER="$ORIGINAL_USER"
-PAYRAM_HOME="$PAYRAM_HOME"
+OS_FAMILY="$(config_value "$OS_FAMILY")"
+OS_DISTRO="$(config_value "$OS_DISTRO")"
+ORIGINAL_USER="$(config_value "$ORIGINAL_USER")"
+PAYRAM_HOME="$(config_value "$PAYRAM_HOME")"
 EOL
   
   # Set proper ownership and permissions
-  chmod 600 "$config_file"
+  chmod 600 "$config_file.partial"
   if [[ "$ORIGINAL_USER" != "root" ]]; then
-    chown "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" "$config_file"
+    chown "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" "$config_file.partial"
   fi
+  # In one step, so a power loss never leaves half a file.
+  mv -f "$config_file.partial" "$config_file" || return 1
   
   log "SUCCESS" "Configuration saved with secure permissions (600)"
 }
@@ -2755,7 +2808,15 @@ configure_port_mapping() {
   echo
 
   while true; do
-    read -e -p "Host port [80]: " host_port
+    if [[ "$UNATTENDED" == true ]]; then
+      host_port=80
+      if ! is_port_free 80; then
+        log "ERROR" "Port 80 is already in use by another service"
+        exit 1
+      fi
+    else
+      read -e -p "Host port [80]: " host_port
+    fi
     host_port="${host_port:-80}"
     if [[ ! "$host_port" =~ ^[0-9]+$ ]] || (( host_port < 1 || host_port > 65535 )); then
       print_color "red" "Invalid port. Enter a number between 1 and 65535."
@@ -2779,17 +2840,18 @@ configure_port_mapping() {
 # stripped so the tokens dedupe cleanly against the install-time mapping.
 # Silent (no output) when no container exists.
 detect_container_published_ports() {
-  payram_container_exists || return 0
-  docker inspect --type container payram --format \
+  local container="${1:-payram}"
+  payram_container_exists "$container" || return 0
+  docker inspect --type container "$container" --format \
     '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostPort}}{{if and .HostIp (ne .HostIp "0.0.0.0")}}{{.HostIp}}:{{end}}{{.HostPort}}:{{$p}}{{println}}{{end}}{{end}}{{end}}' \
     2>/dev/null \
     | sed 's#/tcp$##' \
     | sort -u
 }
 
-# True when a container named payram exists, running or stopped.
+# True when the container (default: payram) exists, running or stopped.
 payram_container_exists() {
-  docker inspect --type container payram >/dev/null 2>&1
+  docker inspect --type container "${1:-payram}" >/dev/null 2>&1
 }
 
 # Echo the image reference the existing `payram` container (running or
@@ -2981,6 +3043,18 @@ run_payram_container() {
   # The install key is in keys/install.key, which the container reads.
   persist_install_key || return 1
 
+  # Redis runs as its own user and must be able to enter /var/log. Made under a
+  # strict umask it is closed to it, and v3.14 then never starts. PayRam's own user
+  # can write in log/, so a link of its making there is not followed; one that
+  # root or the person who installed PayRam made is.
+  local logs="$PAYRAM_CORE_DIR/log/supervisord"
+  if [[ "$OS_FAMILY" != macos && -L "$logs" && -n "$(find "$logs" -maxdepth 0 ! -user root ! -user "$ORIGINAL_USER")" ]]; then
+    log "WARN" "Removing the link $logs; PayRam's logs go to a folder there"
+    rm -f "$logs"
+  fi
+  mkdir -p "$logs"
+  [[ -L "$logs" ]] || chmod a+x "$logs"
+
   # Secrets and optional settings go to docker by name (-e NAME), with the
   # value in docker's environment, so they never appear in `ps` (the database
   # password of an external database is one of them). AES_KEY is
@@ -3065,13 +3139,13 @@ deploy_payram_container() {
     docker rm -v payram &>/dev/null || true
   fi
   
-  # Clean up old images
-  log "INFO" "Cleaning up old PayRam images..."
-  remove_payram_images
-
   if ! pull_payram_image; then
     return 1
   fi
+
+  # After the download, so it reuses the layers of an image that is already here.
+  log "INFO" "Cleaning up old PayRam images..."
+  remove_payram_images "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
 
   # Create data directories (macOS: only log dir needed; postgres uses a named volume)
   if [[ "$OS_FAMILY" == "macos" ]]; then
@@ -3086,6 +3160,9 @@ deploy_payram_container() {
       -exec chown -h "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" {} +
   fi
 
+  # Before the start: if that fails, --update goes on from here.
+  save_configuration || return 1
+
   log "INFO" "Starting PayRam container..."
   # The running check below reports a container that did not start.
   run_payram_container || true
@@ -3094,9 +3171,6 @@ deploy_payram_container() {
   sleep 5
   if docker ps --filter name=payram --filter status=running --format '{{.Names}}' | grep -wq '^payram$'; then
     log "SUCCESS" "PayRam container deployed successfully!"
-    
-    # Save configuration after successful deployment
-    save_configuration
     
     # Perform health check
     if perform_health_check; then
@@ -3120,25 +3194,26 @@ deploy_payram_container() {
 # external/no-SSL). The image ships wget (not curl); -S prints the status line on
 # stderr, which we match for "HTTP/... 200".
 payram_answers() {
+  local container="${1:-payram}"
   local health_url="http://localhost/api/v1/health" ssl_opt=""
   if [[ -n "${SSL_CERT_PATH:-}" ]]; then
     health_url="https://localhost/api/v1/health"
     ssl_opt="--no-check-certificate"
   fi
   # shellcheck disable=SC2086
-  docker exec payram wget -q -O /dev/null -S $ssl_opt "$health_url" 2>&1 | grep -q "HTTP/.* 200"
+  docker exec "$container" wget -q -O /dev/null -S $ssl_opt "$health_url" 2>&1 | grep -q "HTTP/.* 200"
 }
 
-# wait_until_payram_answers MINUTES: the patient check behind the decision to keep
+# wait_until_payram_answers MINUTES [CONTAINER]: the patient check behind the decision to keep
 # a new version or go back. A large database can migrate for minutes, and a line
 # with "error" in the log proves nothing, so only the health endpoint counts. A
 # container that keeps crashing is given up early: PayRam is offline meanwhile.
 wait_until_payram_answers() {
-  local tries=$(( $1 * 12 )) restarts_before restarts
-  restarts_before="$(docker inspect --format '{{.RestartCount}}' payram 2>/dev/null || true)"
+  local tries=$(( $1 * 12 )) container="${2:-payram}" restarts_before restarts
+  restarts_before="$(docker inspect --format '{{.RestartCount}}' "$container" 2>/dev/null || true)"
   while (( tries > 0 )); do
-    if payram_answers; then return 0; fi
-    restarts="$(docker inspect --format '{{.RestartCount}}' payram 2>/dev/null || true)"
+    if payram_answers "$container"; then return 0; fi
+    restarts="$(docker inspect --format '{{.RestartCount}}' "$container" 2>/dev/null || true)"
     if (( ${restarts:-0} - ${restarts_before:-0} >= 5 )); then return 1; fi
     sleep "${HEALTH_POLL_SECONDS:-5}"
     tries=$((tries - 1))
@@ -3305,7 +3380,7 @@ validate_upgrade_readiness() {
     print_color "blue" "╚════════════════════════════════════════════════════════════╝"
     echo
     print_color "yellow" "⚠️  Some non-critical issues were found. Continue? (y/N): "
-    read -r continue_choice
+    if [[ "$UNATTENDED" == true ]]; then continue_choice=y; else read -r continue_choice; fi
     if [[ "$continue_choice" =~ ^[Yy]$ ]]; then
       return 0
     else
@@ -3335,6 +3410,7 @@ validate_upgrade_readiness() {
 # a locked table or a large database cannot hold that up, and there is no time
 # limit to run into.
 PREVIOUS_CONTAINER="payram-previous"
+PUTTING_BACK_MARKER=".putting-data-back"   # in PAYRAM_INFO_DIR while undo_unfinished_update moves the data
 UPDATE_BACKUP_DIR=""        # this update's backup folder
 UNFINISHED_UPDATE=""        # "" | stopped | replaced: what undo has to put back
 DATABASE_BACKED_UP=false    # --database-backed-up
@@ -3426,11 +3502,17 @@ undo_unfinished_update() {
       docker rm -f payram >/dev/null 2>&1
       # Moved, not copied: it needs no space and is done at once.
       mkdir -p "$UPDATE_BACKUP_DIR/data-of-failed-version"
+      # From here until the end the data is in two places: no later run may start on it.
+      echo "$UPDATE_BACKUP_DIR" > "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"; sync
       for folder in db keys; do
         [[ -e "$UPDATE_BACKUP_DIR/data/$folder" ]] || continue
-        mv "$PAYRAM_CORE_DIR/$folder" "$UPDATE_BACKUP_DIR/data-of-failed-version/$folder"
-        mv "$UPDATE_BACKUP_DIR/data/$folder" "$PAYRAM_CORE_DIR/$folder"
+        if ! mv "$PAYRAM_CORE_DIR/$folder" "$UPDATE_BACKUP_DIR/data-of-failed-version/$folder" \
+           || ! mv "$UPDATE_BACKUP_DIR/data/$folder" "$PAYRAM_CORE_DIR/$folder"; then
+          log "ERROR" "The data from before the update could not be put back (is the disk full?), so PayRam was not started. Nothing is lost: it is in $UPDATE_BACKUP_DIR/data. Please contact PayRam support."
+          return
+        fi
       done
+      sync; rm -f "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"
       docker rename "$PREVIOUS_CONTAINER" payram >/dev/null
     fi
     cp -p "$UPDATE_BACKUP_DIR/config.env" "$PAYRAM_INFO_DIR/config.env"
@@ -3462,12 +3544,246 @@ remove_older_update_backups() {
   done
 }
 
+# --- DIGITALOCEAN DROPLETS FROM OLDER SNAPSHOTS ---
+# The 1-Click image installs PayRam with this script. Older snapshots ran it
+# their own way: payram.service started a container named payram-mainnet and
+# deleted it on every stop, which payram-updater cannot work with. --update
+# turns such a droplet into a normal install once, on the version it already
+# runs, and then updates it like any other. If PayRam does not answer after the
+# change, the droplet is put back as it was.
+DROPLET_UNIT="/etc/systemd/system/payram.service"
+DROPLET_CONTAINER="payram-mainnet"
+DROPLET_DATA_DIR="/root/payram"
+# The service file last: without it this is no longer an older droplet.
+DROPLET_FILES=(/opt/payram/welcome.sh /etc/update-motd.d/99-image-readme
+  /usr/local/bin/payram-{logs,provision-secrets,status,use-external-db,wait-for-db} "$DROPLET_UNIT")
+DROPLET_MARKER=".droplet-conversion"   # in PAYRAM_INFO_DIR from before the first change until the last
+DROPLET_CONVERSION=""       # "running" while undo_droplet_conversion has something to put back
+
+# A droplet someone moved by hand is a normal install, whatever is left of the
+# old service file: it has a payram container or a config.env, and no marker.
+is_older_droplet() {
+  grep -qs -- "--name $DROPLET_CONTAINER" "$DROPLET_UNIT" || return 1
+  if [[ -f "$PAYRAM_INFO_DIR/$DROPLET_MARKER" ]]; then return 0; fi
+  if payram_container_exists; then return 1; fi
+  payram_container_exists "$DROPLET_CONTAINER" || [[ ! -f "$PAYRAM_INFO_DIR/config.env" ]]
+}
+
+# True when the data folder, or a folder in it, is on a disk of its own.
+droplet_data_is_mounted() {
+  [[ -L "$DROPLET_DATA_DIR" ]] \
+    || awk -v dir="$DROPLET_DATA_DIR" '$5 == dir || index($5, dir "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+# Names of settings and folders the droplet's container has and a normal
+# install does not carry over (someone edited payram.service or payram.env).
+# Names only: a value can be a secret.
+unknown_droplet_settings() {
+  local image_id="$1" line
+  local known=" AES_KEY BLOCKCHAIN_NETWORK_TYPE SERVER SSL_CERT_PATH POSTGRES_HOST POSTGRES_PORT POSTGRES_DATABASE POSTGRES_USERNAME POSTGRES_PASSWORD ${PASSTHROUGH_ENV_VARS[*]} "
+  local from_image
+  from_image="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image_id")"
+  while IFS= read -r line; do
+    [[ -n "${line#*=}" && "$known" != *" ${line%%=*} "* && "$line" != "PAYMENTS_APP_SERVER_URL=https://x.payram.com" ]] || continue
+    grep -qxF -- "$line" <<< "$from_image" || echo "setting ${line%%=*}"
+  done < <(docker inspect --type container "$DROPLET_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}')
+  docker inspect --type container "$DROPLET_CONTAINER" --format '{{range .Mounts}}{{.Source}}:{{.Destination}}{{println}}{{end}}' \
+    | grep -vxE "|$DROPLET_DATA_DIR:/root/payram|$DROPLET_DATA_DIR/log/supervisord:/var/log|$DROPLET_DATA_DIR/db/postgres:/var/lib/payram/db/postgres|/etc/letsencrypt:/etc/letsencrypt" \
+    | sed 's/^/folder /' || true
+}
+
+# Write config.env from what the droplet's running container uses. The droplet
+# keeps running as it was until this is done.
+save_droplet_configuration() {
+  local image_id unknown name
+  if ! payram_container_exists "$DROPLET_CONTAINER"; then
+    log "ERROR" "PayRam is not running on this droplet. Start it first: systemctl start payram"
+    return 1
+  fi
+  # The same folder under both names: a run was cut off after moving it.
+  if [[ -e "$PAYRAM_CORE_DIR" && ! "$PAYRAM_CORE_DIR" -ef "$DROPLET_DATA_DIR" ]] && ! rmdir "$PAYRAM_CORE_DIR" 2>/dev/null; then
+    log "ERROR" "$PAYRAM_CORE_DIR already exists, so this droplet's data cannot take its place. Nothing was changed."
+    return 1
+  fi
+  # Moving it would break the mount at the next restart, and an update's way back
+  # needs the data and its backup on one disk.
+  if [[ ! -e "$PAYRAM_CORE_DIR" ]] && droplet_data_is_mounted; then
+    log "ERROR" "$DROPLET_DATA_DIR is on a disk of its own, which this change does not support. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  image_id="$(docker inspect --type container --format '{{.Image}}' "$DROPLET_CONTAINER")"
+  unknown="$(unknown_droplet_settings "$image_id")"
+  if [[ -n "$unknown" ]]; then
+    log "ERROR" "This droplet's PayRam was given extra settings that would be lost, so nothing was changed. Remove them from $DROPLET_UNIT or /etc/payram/payram.env if you do not need them, or ask PayRam support:"
+    printf '%s\n' "$unknown" | sed 's/^/   /'
+    return 1
+  fi
+
+  NETWORK_TYPE="$(detect_container_env_value BLOCKCHAIN_NETWORK_TYPE "$DROPLET_CONTAINER")"
+  SERVER="$(detect_container_env_value SERVER "$DROPLET_CONTAINER")"
+  SSL_CERT_PATH="$(detect_container_env_value SSL_CERT_PATH "$DROPLET_CONTAINER")"
+  DB_HOST="$(detect_container_env_value POSTGRES_HOST "$DROPLET_CONTAINER")"
+  DB_PORT="$(detect_container_env_value POSTGRES_PORT "$DROPLET_CONTAINER")"
+  DB_NAME="$(detect_container_env_value POSTGRES_DATABASE "$DROPLET_CONTAINER")"
+  DB_USER="$(detect_container_env_value POSTGRES_USERNAME "$DROPLET_CONTAINER")"
+  # Without one, the bundled database: the value every install passes for it.
+  DB_PASSWORD="$(detect_container_env_value POSTGRES_PASSWORD "$DROPLET_CONTAINER")"
+  DB_PASSWORD="${DB_PASSWORD:-payram123}"
+  for name in "${PASSTHROUGH_ENV_VARS[@]}"; do
+    printf -v "$name" '%s' "$(detect_container_env_value "$name" "$DROPLET_CONTAINER")"
+  done
+  if database_is_bundled && [[ ! -f "$DROPLET_DATA_DIR/db/postgres/PG_VERSION" ]]; then
+    log "ERROR" "PayRam's database is not in $DROPLET_DATA_DIR. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  AES_KEY="$(read_key_file "$DROPLET_DATA_DIR/keys/$INSTALL_KEY_FILE_NAME")"
+  AES_KEY="${AES_KEY:-$(detect_container_env_value AES_KEY "$DROPLET_CONTAINER")}"
+  if [[ -z "$AES_KEY" ]]; then
+    log "ERROR" "The install key was not found on this droplet. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  RETAINED_PORTS="$(detect_container_published_ports "$DROPLET_CONTAINER" | tr '\n' ' ')"
+  if [[ -z "$RETAINED_PORTS" ]]; then
+    log "ERROR" "This droplet's PayRam publishes no port, so $DROPLET_UNIT was changed in a way a normal install does not support. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+
+  # "latest" moves with every download; the version it holds now does not.
+  IMAGE_TAG="$(payram_image_version "$image_id")"
+  if [[ -z "$IMAGE_TAG" ]]; then
+    log "ERROR" "Cannot tell which PayRam version this droplet runs. Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+  docker tag "$image_id" "payramapp/payram:$IMAGE_TAG" || return 1
+  mkdir -p "$PAYRAM_INFO_DIR" && touch "$PAYRAM_INFO_DIR/$DROPLET_MARKER" && save_configuration && sync
+}
+
+# Runs on every exit. Puts the droplet back when its conversion did not finish.
+undo_droplet_conversion() {
+  local report
+  [[ "$DROPLET_CONVERSION" == running ]] || return 0
+  DROPLET_CONVERSION=""
+  set +e
+  trap '' INT TERM HUP
+  log "WARN" "The change did not finish. Putting this droplet back as it was..."
+  report="$PAYRAM_HOME/payram-droplet-report.log"
+  (umask 077; docker logs --tail 200 payram > "$report" 2>&1)
+  docker rm -f payram >/dev/null 2>&1
+  # The service starts "latest": make that the version that ran, also when a
+  # newer one was downloaded meanwhile.
+  docker tag "payramapp/payram:$IMAGE_TAG" payramapp/payram:latest
+  # The folder goes back only to where nothing is: never into another one.
+  if [[ "$(readlink "$DROPLET_DATA_DIR")" == "$PAYRAM_CORE_DIR" ]]; then rm -f "$DROPLET_DATA_DIR"; fi
+  if [[ -e "$PAYRAM_CORE_DIR" && ! -e "$DROPLET_DATA_DIR" ]]; then
+    mv "$PAYRAM_CORE_DIR" "$DROPLET_DATA_DIR"
+  fi
+  rm -f "$PAYRAM_INFO_DIR/config.env" "$PAYRAM_INFO_DIR/$DROPLET_MARKER"
+  systemctl enable --now "$(basename "$DROPLET_UNIT")" >/dev/null 2>&1
+  if wait_until_payram_answers "$HEALTH_WAIT_MINUTES" "$DROPLET_CONTAINER"; then
+    log "SUCCESS" "PayRam runs on this droplet as it did before. It was not updated. Details for PayRam support: $LOG_FILE and $report"
+  else
+    log "ERROR" "PayRam did not start again. Its data is safe in $DROPLET_DATA_DIR. See: journalctl -u payram"
+  fi
+}
+
+# Every step checks itself: the callers use `|| return`, which turns set -e off.
+move_droplet_to_standard_layout() {
+  local unit
+  unit="$(basename "$DROPLET_UNIT")"
+  systemctl disable "$unit" >/dev/null 2>&1 || return 1
+  # Stopped here first: the unit gives the database only ten seconds.
+  docker stop -t 120 "$DROPLET_CONTAINER" >/dev/null 2>&1
+  systemctl stop "$unit" || return 1
+  docker rm -f "$DROPLET_CONTAINER" >/dev/null 2>&1
+  docker stop -t 120 payram >/dev/null 2>&1   # half made by a run that was cut off
+  docker rm payram >/dev/null 2>&1
+
+  if [[ ! -e "$PAYRAM_CORE_DIR" ]]; then
+    mv "$DROPLET_DATA_DIR" "$PAYRAM_CORE_DIR" || return 1
+  fi
+  # The old path keeps working, for backup jobs that use it.
+  [[ -e "$DROPLET_DATA_DIR" ]] || ln -s "$PAYRAM_CORE_DIR" "$DROPLET_DATA_DIR" || return 1
+  if database_is_bundled && ! database_files_on_host; then
+    log "ERROR" "PayRam's database is not in $PAYRAM_CORE_DIR, so it would start empty"
+    return 1
+  fi
+
+  build_publish_args
+  run_payram_container || return 1
+  if ! wait_until_payram_answers "$HEALTH_WAIT_MINUTES"; then
+    log "ERROR" "PayRam did not answer after the change"
+    return 1
+  fi
+}
+
+convert_older_droplet() {
+  local file kept="$PAYRAM_HOME/.payram-backups/droplet-setup"
+  if [[ "$PAYRAM_HOME" != /root ]]; then
+    log "ERROR" "On a DigitalOcean droplet PayRam belongs to root. Log in as root and run this again."
+    return 1
+  fi
+  log "INFO" "This is a DigitalOcean droplet from an older snapshot. It becomes a normal PayRam install first: same version, same data, and PayRam is away for a moment."
+  if [[ -f "$PAYRAM_INFO_DIR/config.env" && ! -f "$PAYRAM_INFO_DIR/$DROPLET_MARKER" ]]; then
+    log "ERROR" "$PAYRAM_INFO_DIR/config.env exists, but not from this step, so it may not match this droplet. Nothing was changed. Move it away and run this again."
+    return 1
+  fi
+  # The service is off only when an earlier run was cut off (power loss) after it
+  # saved the settings: go on from them. Otherwise read what runs now.
+  if [[ ! -f "$PAYRAM_INFO_DIR/config.env" ]] || payram_container_exists "$DROPLET_CONTAINER" \
+     || systemctl is-enabled --quiet "$(basename "$DROPLET_UNIT")"; then
+    detect_system_info
+    save_droplet_configuration || return 1
+  fi
+  load_configuration || return 1
+
+  if ! payram_answers; then
+    trap undo_droplet_conversion EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap exit_on_lost_session HUP
+    DROPLET_CONVERSION=running
+    move_droplet_to_standard_layout || return 1
+    DROPLET_CONVERSION=""
+    trap - EXIT INT TERM HUP
+  fi
+  # On the disk, and the same key, before the other copies of it go.
+  sync
+  if [[ "$(read_key_file "$PAYRAM_CORE_DIR/keys/$INSTALL_KEY_FILE_NAME")" != "$AES_KEY" ]]; then
+    log "ERROR" "The install key was not saved in $PAYRAM_CORE_DIR/keys. PayRam runs; please contact PayRam support before you update it."
+    return 1
+  fi
+  save_configuration || return 1
+
+  if command -v ufw >/dev/null 2>&1; then
+    # The updater listens on Docker's bridge, which the droplet's firewall blocks.
+    ufw allow in on docker0 to any port 2567 proto tcp >/dev/null || true
+    if database_is_bundled; then ufw delete allow 5432/tcp >/dev/null 2>&1 || true; fi
+  fi
+  # The old setup is kept, private, but no longer runs.
+  # Its settings files are not: they hold the install key and the database
+  # password, which are in the keys folder and config.env now.
+  for file in "$PAYRAM_CORE_DIR/payram.env" /etc/payram/payram.env; do
+    if [[ -f "$file" ]]; then shred_file "$file"; fi
+  done
+  (umask 077; mkdir -p "$kept")
+  for file in "${DROPLET_FILES[@]}"; do
+    if [[ -e "$file" ]]; then mv -f "$file" "$kept/"; fi
+  done
+  rm -f "$PAYRAM_INFO_DIR/$DROPLET_MARKER"
+  systemctl daemon-reload
+  log "SUCCESS" "This droplet is a normal PayRam install now"
+  log "WARN" "If you have your own backup job or scripts, change them: the data is in $PAYRAM_CORE_DIR (was $DROPLET_DATA_DIR) and the container is called payram (was $DROPLET_CONTAINER)"
+}
+
 # Container update workflow
 update_payram_container() {
   log "INFO" "Starting PayRam update process..."
   
   # Load existing configuration
   get_payram_directories
+  if is_older_droplet; then
+    convert_older_droplet || return 1
+  fi
   if ! load_configuration; then
     log "ERROR" "Cannot update - no existing configuration found"
     log "INFO" "Please run initial setup first (without --update flag)"
@@ -3594,6 +3910,13 @@ deploy_payram_container_update() {
     running_ref="$(detect_container_image)"
   fi
 
+  # An earlier way back stopped half way (power loss, full disk): the database or
+  # the key may be missing here, and a start would make new ones.
+  if [[ -f "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER" ]]; then
+    log "ERROR" "An earlier update stopped while it was putting PayRam's data back. Nothing is lost: the data is in $(cat "$PAYRAM_INFO_DIR/$PUTTING_BACK_MARKER"). Nothing was changed; please contact PayRam support."
+    return 1
+  fi
+
   # Generate AES key if not exists
   if [[ -z "$AES_KEY" ]]; then
     generate_aes_key || return 1
@@ -3685,8 +4008,11 @@ deploy_payram_container_update() {
   save_configuration
 
   log "INFO" "Starting updated PayRam container..."
-  # The running check below reports a container that did not start.
-  run_payram_container || true
+  # Without a way back, the running check below reports a container that did not start.
+  if ! run_payram_container && [[ "$has_way_back" == true ]]; then
+    log "ERROR" "PayRam $IMAGE_TAG could not be started"
+    return 1
+  fi
 
   # With a way back, the new version stays only if it answers.
   if [[ "$has_way_back" == true ]]; then
@@ -3744,6 +4070,17 @@ reconfigure_container() {
   # Retain the existing container's published ports across the recreate
   # (must run before the docker rm below).
   build_publish_args
+  # An install made without a certificate publishes port 80 only, and with one
+  # PayRam answers on 443.
+  if [[ -n "${SSL_CERT_PATH:-}" && " $RETAINED_PORTS " != *:443[\ /]* ]]; then
+    if is_port_free 443; then
+      RETAINED_PORTS="${RETAINED_PORTS:+$RETAINED_PORTS }443:443"
+      build_publish_args
+      save_configuration || return 1
+    else
+      log "WARN" "Port 443 is in use by another service, so PayRam's HTTPS is not reachable from outside"
+    fi
+  fi
 
   print_color "yellow" "⏹️  Stopping PayRam container..."
   docker stop payram 2>/dev/null || true
@@ -5027,6 +5364,13 @@ OPTIONS:
     --mainnet               Set up mainnet environment (PRODUCTION mode, use with caution!)
     --tag=<tag>             Specify Docker image tag (required with --update)
     --debug                 Enable debug logging
+    --unattended            With --mainnet or --testnet: install without questions, on HTTP port 80,
+                            with the built-in database, or with the external one in POSTGRES_HOST,
+                            POSTGRES_PORT, POSTGRES_DATABASE, POSTGRES_USERNAME and POSTGRES_PASSWORD.
+                            With --update: like --yes, and go on when a check only warns.
+                            Plain sudo drops POSTGRES_*; set and export them, then run it with
+                            sudo --preserve-env=POSTGRES_HOST,POSTGRES_PORT,... (only names, so the
+                            password is not in the process list)
     -y, --yes               Answer the optional questions with their default (yes), e.g. removing
                             the old key file ~/.payraminfo/aes/<key> after a v3.14 update. With
                             --update it goes to the target version without asking.
@@ -5114,6 +5458,11 @@ check_existing_installation() {
   
   # Initialize directories for checking
   get_payram_directories
+
+  if is_older_droplet; then
+    log "WARN" "PayRam is already installed on this droplet. To update it, run: $(build_remote_command sudo --update)"
+    exit 0
+  fi
   
   # Check for running container (only if docker is available)
   if command -v docker >/dev/null 2>&1 && \
@@ -5135,7 +5484,10 @@ check_existing_installation() {
   fi
   
   # Check for data directories
-  if [[ -d "$PAYRAM_CORE_DIR" ]]; then
+  # Not for the keys folder or the database's CA certificate alone: those are
+  # there before PayRam first ran (an install whose download failed, or a
+  # certificate copied there first, as the README says).
+  if [[ -n "$(find "$PAYRAM_CORE_DIR" -mindepth 1 -maxdepth 1 ! -name keys ! -name tls 2>/dev/null)" ]]; then
     data_exists=true
     installation_found=true
   fi
@@ -5233,6 +5585,7 @@ check_existing_installation() {
     print_color "gray" "  • Start existing container: docker start payram"
   fi
   echo
+  if [[ "$UNATTENDED" == true ]]; then exit 1; fi   # nobody reads this: PayRam does not run
   exit 0
 }
 
@@ -5293,6 +5646,11 @@ main() {
         DEBUG=1
         shift
         ;;
+      --unattended)
+        UNATTENDED=true
+        ASSUME_YES=true
+        shift
+        ;;
       -y|--yes)
         ASSUME_YES=true
         shift
@@ -5309,6 +5667,11 @@ main() {
     esac
   done
   
+  if [[ "$UNATTENDED" == true && "$testnet_mode" != true && "$mainnet_mode" != true && "$update_mode" != true ]]; then
+    log "ERROR" "--unattended needs --mainnet, --testnet or --update"
+    exit 1
+  fi
+
   # If no arguments were provided, show interactive menu
   if [[ $args_processed -eq 0 ]]; then
     show_interactive_menu
@@ -5437,7 +5800,9 @@ main() {
   print_color "gray" "  • Backup critical: the keys folder + database data"
   echo
   
-  read -e -p "Press [Enter] to deploy PayRam container..."
+  if [[ "$UNATTENDED" != true ]]; then
+    read -e -p "Press [Enter] to deploy PayRam container..."
+  fi
   
   # Step 7: Deploy container
   if deploy_payram_container; then

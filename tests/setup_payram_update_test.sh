@@ -2113,6 +2113,136 @@ test_update_never_weakens_tls_unasked() {
   expect_container_env POSTGRES_SSLMODE prefer
 }
 
+# --unattended asks nothing: built-in database, or the one in POSTGRES_*.
+test_new_install_without_questions() {
+  local answers='is_port_free() { :; }; uname() { echo Linux; }; UNATTENDED=true; get_payram_directories; configure_database; configure_ssl; configure_port_mapping; generate_aes_key; echo "chose $DB_HOST/$DB_NAME ${POSTGRES_SSLMODE:-} ports $PRIMARY_PORT_MAPPING"'
+  new_case unattended-built-in
+  run_setup "$answers" ""
+  expect_rc 0
+  expect_output "chose localhost/payram prefer ports 80:80"
+
+  new_case unattended-external
+  fake_psql require
+  POSTGRES_HOST=db.example.com POSTGRES_DATABASE=shop POSTGRES_USERNAME=u POSTGRES_PASSWORD=pw run_setup "$answers" ""
+  expect_rc 0
+  expect_output "chose db.example.com/shop require ports 80:80"
+
+  new_case unattended-external-incomplete
+  POSTGRES_HOST=db.example.com run_setup "$answers" ""
+  expect_rc 1
+  expect_output "POSTGRES_DATABASE must be set too"
+}
+
+# config.env is read as shell code by every run: whatever a value holds comes
+# back as it was, and is never executed.
+test_config_keeps_every_character() {
+  local value='a"b$c`touch '"$WORK_DIR"'/ran`d\e$(touch '"$WORK_DIR"'/ran)'"'"'f $%k'
+  new_case config-characters
+  VALUE="$value" run_setup 'get_payram_directories; DB_PASSWORD="$VALUE"; AES_KEY="$VALUE"; OS_FAMILY=debian; OS_DISTRO=ubuntu; save_configuration; DB_PASSWORD=""; AES_KEY=""; load_configuration; [[ "$DB_PASSWORD" == "$VALUE" && "$AES_KEY" == "$VALUE" ]] && echo "every character kept"' ""
+  expect_rc 0
+  expect_output "every character kept"
+  if [[ -e "$WORK_DIR/ran" ]]; then fail "a value in config.env was executed"; else pass; fi
+}
+
+# An install that stopped before PayRam first ran is not an installation; its
+# key is used again. Neither is a CA certificate copied there first.
+test_an_unfinished_install_can_be_run_again() {
+  local ask='check_existing_installation; UNATTENDED=true; generate_aes_key; echo "key $AES_KEY"'
+  new_case unfinished-install
+  mkdir -p "$HOME_DIR/.payram-core/keys" "$HOME_DIR/.payram-core/tls"; rmdir "$HOME_DIR/.payraminfo"
+  printf 'first-key' > "$HOME_DIR/.payram-core/keys/install.key"
+  run_setup "$ask" ""
+  expect_rc 0
+  expect_output "key first-key"
+
+  new_case finished-install
+  rmdir "$HOME_DIR/.payraminfo"; mkdir -p "$HOME_DIR/.payram-core/db"
+  run_setup "$ask" ""
+  expect_output "EXISTING PAYRAM INSTALLATION"
+  expect_no_output "key first-key"
+}
+
+# A certificate added to an install that started without one: HTTPS is published.
+test_adding_a_certificate_publishes_443() {
+  local add='get_payram_directories; load_configuration; SSL_CERT_PATH=/etc/letsencrypt/live/x; reconfigure_container'
+  new_update_case ssl-added-later
+  set_config RETAINED_PORTS "80:80"; : > "$STATE/container/ports"; echo 80:80 > "$STATE/container/ports"
+  run_setup "is_port_free() { :; }; $add" ""
+  expect_rc 0
+  expect_ports "80:80 443:443"
+  expect_config RETAINED_PORTS "80:80 443:443"
+
+  new_update_case ssl-443-in-use
+  set_config RETAINED_PORTS "80:80"; echo 80:80 > "$STATE/container/ports"
+  run_setup "is_port_free() { return 1; }; $add" ""
+  expect_rc 0
+  expect_ports "80:80"
+  expect_output "Port 443 is in use"
+}
+
+# The data from before an update could not be put back: PayRam stays stopped
+# rather than run the old version on the new version's database.
+test_undo_never_starts_on_half_restored_data() {
+  new_update_case undo-move-fails
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 run_setup 'mv() { case "$*" in */data/db*) return 1 ;; esac; command mv "$@"; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "could not be put back"
+  expect_not_called '^docker start payram$'
+  run_update "y\n1\n\n" 3.14.0
+  expect_rc 1
+  expect_not_called '^docker run'
+}
+
+# The new version cannot even be started: back at once, not after ten minutes.
+test_update_goes_back_at_once_when_the_start_fails() {
+  new_update_case start-refused
+  FAKE_RUN_FAIL=1 run_setup 'sleep() { [[ "$1" != 5 ]] || echo waited; }; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "could not be started"
+  expect_container "$V312" running
+  expect_db "my payments"
+}
+
+# The way back of an earlier update stopped half way: never start on what is
+# there, empty or without its key, whatever is missing.
+test_no_start_while_data_is_being_put_back() {
+  new_update_case way-back-cut-off
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 run_setup 'mv() { case "$*" in */data/keys*) kill -KILL $$ ;; esac; command mv "$@"; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0 2>/dev/null
+  if [[ -f "$HOME_DIR/.payraminfo/.putting-data-back" ]]; then pass; else fail "no marker while the data was moved"; fi
+  run_update "y\n1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "stopped while it was putting PayRam's data back"
+  expect_not_called '^docker run'
+  if [[ -e "$HOME_DIR/.payram-core/keys/install.key" ]]; then fail "a new install key was made"; else pass; fi
+}
+
+# A first install whose container did not start goes on with --update, unasked.
+test_a_first_install_that_did_not_start_goes_on() {
+  new_case first-start-refused
+  FAKE_RUN_FAIL=1 run_setup 'OS_FAMILY=debian; OS_DISTRO=ubuntu; get_payram_directories; UNATTENDED=true; configure_internal_database; PRIMARY_PORT_MAPPING=80:80; IMAGE_TAG=3.14.0; deploy_payram_container' ""
+  expect_rc 1
+  run_setup 'UNATTENDED=true; ASSUME_YES=true; docker rm -f payram; update_payram_container' "" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+}
+
+# Which droplets --update converts. The conversion itself: tests/droplet.
+test_only_an_older_droplet_is_converted() {
+  local ask='DROPLET_UNIT="$3/payram.service"; PAYRAM_INFO_DIR="$3/.payraminfo"; if is_older_droplet; then echo older; else echo normal; fi'
+  new_case droplet-older
+  printf 'ExecStart=/usr/bin/docker run --rm \\\n  --name payram-mainnet \\\n' > "$HOME_DIR/payram.service"
+  run_setup "$ask" ""; expect_output older
+  # Moved by hand, its container gone for a moment (an update that was cut off).
+  touch "$HOME_DIR/.payraminfo/config.env"
+  run_setup "$ask" ""; expect_output normal
+  add_container payramapp/payram:3.14.0 "80:80"
+  run_setup "$ask" ""; expect_output normal
+  touch "$HOME_DIR/.payraminfo/.droplet-conversion"
+  run_setup "$ask" ""; expect_output older
+  rm "$HOME_DIR/payram.service"
+  run_setup "$ask" ""; expect_output normal
+}
+
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done

@@ -101,12 +101,19 @@ PayRam already installed — nothing to compile, configure, or paste into a term
 
 Full walkthrough: **[DigitalOcean 1-Click deployment guide](https://docs.payram.com/deployment-guide/digitalocean-1-click)**
 
-Runs on Ubuntu 24.04 LTS. Marketplace listing: <https://marketplace.digitalocean.com/apps/payram>
+**Older droplet, no Update button?** Run `bash <(curl -fsSL https://payram.com/setup_payram.sh) --update` on it once, as root.
+
+Marketplace listing: <https://marketplace.digitalocean.com/apps/payram>
 
 ### Option 2: Direct Install (Recommended for existing servers)
 ```bash
 bash <(curl -fsSL https://payram.com/setup_payram.sh)
 ```
+
+**Without questions** (scripts, images): add `--mainnet --unattended` or `--testnet --unattended`.
+PayRam starts on HTTP port 80 with its built-in database, or with the external one in
+`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DATABASE`, `POSTGRES_USERNAME` and
+`POSTGRES_PASSWORD` (exported; with `sudo`, add `--preserve-env=` and their names).
 
 ### Option 3: One-Line with Arguments
 ```bash
