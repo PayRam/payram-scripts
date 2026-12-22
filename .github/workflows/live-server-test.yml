@@ -1,0 +1,36 @@
+name: Live server test
+on:
+  push:
+    branches: [test/live-server]
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-22.04, ubuntu-24.04] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tests/setup_payram_update_test.sh 2>/dev/null | grep 'FAIL\|passed' | tee out; grep -q ' 0 failed' out
+  server:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-22.04, ubuntu-24.04] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo -H bash tests/server/run.sh
+  https:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; df -h / | tail -1; bash tests/https/run.sh
+  droplet:
+    strategy: { fail-fast: false, matrix: { case: [oldest, newest, undo, unhealthy, refused, interrupted, powerloss] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: { repository: PayRam/payram-digitalocean, path: droplet-repo, fetch-depth: 0 }
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; DROPLET_REPO=$PWD/droplet-repo bash tests/droplet/run.sh ${{ matrix.case }}
