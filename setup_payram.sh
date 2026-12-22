@@ -5770,13 +5770,13 @@ OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on update
     PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS   Allow webhooks to private addresses
     PAYRAM_GEO_LOOKUP_URL                  IP lookup service URL
 
+    Plain sudo drops these; pass them through env, for example:
+      sudo env PAYRAM_API_LISTEN=0.0.0.0 bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'
+
 AUTOMATIC UPDATES:
     A new install asks whether new releases may install by themselves. PAYRAM_AUTO_UPDATE=yes or
     no answers it; with --unattended they stay off unless it is yes. An update never changes the
     setting. Later: Settings in the dashboard, or sudo payram-updater auto-update on|off|status
-
-    Plain sudo drops these; pass them through env, for example:
-      sudo env PAYRAM_API_LISTEN=0.0.0.0 bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'
 
 THE INSTALL KEY:
     The key that decrypts your hot wallet keys is stored in the keys folder,
