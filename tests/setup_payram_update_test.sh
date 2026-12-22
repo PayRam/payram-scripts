@@ -2243,6 +2243,65 @@ test_only_an_older_droplet_is_converted() {
   run_setup "$ask" ""; expect_output normal
 }
 
+# A new install asks once whether releases may install by themselves, Enter
+# means yes, and nobody who cannot answer is switched on.
+test_auto_update_question() {
+  local ask='uname() { echo Linux; }; OS_FAMILY=debian; ask_auto_update; echo "AUTO_UPDATE=$AUTO_UPDATE"'
+  local answer want
+  while IFS='|' read -r answer want; do
+    new_case "auto-update-ask-${answer//[^a-z]/_}-$want"
+    run_setup "$ask" "$answer"
+    expect_rc 0
+    expect_output "AUTO_UPDATE=$want"
+  done <<'ANSWERS'
+\n|yes
+y\n|yes
+YES\n|yes
+n\n|no
+No\n|no
+maybe\nn\n|no
+|no
+ANSWERS
+  new_case auto-update-unattended
+  run_setup "UNATTENDED=true; ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
+  new_case auto-update-unattended-yes
+  PAYRAM_AUTO_UPDATE=yes run_setup "UNATTENDED=true; $ask" ""; expect_output "AUTO_UPDATE=yes"
+  new_case auto-update-assume-yes
+  run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=yes"
+  new_case auto-update-variable-no
+  PAYRAM_AUTO_UPDATE=No run_setup "ASSUME_YES=true; $ask" ""; expect_output "AUTO_UPDATE=no"
+  new_case auto-update-macos
+  run_setup 'OS_FAMILY=macos; ask_auto_update; echo "AUTO_UPDATE=$AUTO_UPDATE"' ""; expect_output "AUTO_UPDATE=no"
+}
+
+# The answer reaches the updater; one that is older, or not running, is a note
+# and never a failed install. "no" runs nothing.
+test_auto_update_is_turned_on() {
+  new_case auto-update-on
+  printf '#!/bin/bash\necho "$*" > "%s/updater-args"\n' "$CASE_DIR" > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; turn_on_auto_update' ""
+  expect_rc 0
+  expect_output "Automatic updates are on"
+  if [[ "$(cat "$CASE_DIR/updater-args")" == "auto-update on" ]]; then pass; else fail "the updater was asked: $(cat "$CASE_DIR/updater-args")"; fi
+  rm "$CASE_DIR/updater-args"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; turn_on_auto_update' ""
+  expect_rc 0
+  if [[ -e "$CASE_DIR/updater-args" ]]; then fail "the updater was asked after a no"; else pass; fi
+
+  new_case auto-update-older-updater
+  printf '#!/bin/bash\necho "Unknown command: $1" >&2; exit 1\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; turn_on_auto_update' ""
+  expect_rc 0
+  expect_output "sudo payram-updater auto-update on"
+}
+
+# An update of an existing install never asks and never changes the setting.
+test_update_never_touches_auto_update() {
+  local body
+  body="$(sed -n '/^update_payram_container() {/,/^}/p; /^install_updater_or_warn() {/,/^}/p' "$SETUP_SCRIPT")"
+  if grep -q 'auto_update' <<<"$body"; then fail "the update path touches automatic updates"; else pass; fi
+}
+
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done

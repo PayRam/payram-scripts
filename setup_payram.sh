@@ -1981,6 +1981,8 @@ INSTALL_KEY_FILE_NAME="install.key"
 ASSUME_YES=false
 # --unattended: install without questions (implies --yes).
 UNATTENDED=false
+# yes when a new install's releases may install by themselves (ask_auto_update)
+AUTO_UPDATE=no
 INSTALL_KEY_MARKER_NAME=".install-key-in-file"
 
 # True once the container has stored the install key itself.
@@ -5121,6 +5123,50 @@ install_payram_updater() {
   echo
 }
 
+# ask_auto_update: on a new install, whether PayRam's releases may install by
+# themselves. Sets AUTO_UPDATE to yes or no. PAYRAM_AUTO_UPDATE=yes|no answers
+# it. Nobody is asked with --unattended, so there it stays off unless that
+# variable says yes; nor on macOS, where the updater does not run as a service.
+ask_auto_update() {
+  AUTO_UPDATE=no
+  if [[ "$OS_FAMILY" == "macos" || "$(uname -s)" == "Darwin" ]]; then return 0; fi
+  case "$(tr '[:upper:]' '[:lower:]' <<<"${PAYRAM_AUTO_UPDATE:-}")" in
+    yes|y|true|on|1) AUTO_UPDATE=yes; return 0 ;;
+    no|n|false|off|0) return 0 ;;
+    "") ;;
+    *) log "WARN" "PAYRAM_AUTO_UPDATE is \"$PAYRAM_AUTO_UPDATE\"; use yes or no" ;;
+  esac
+  if [[ "$UNATTENDED" == true ]]; then return 0; fi
+  if [[ "$ASSUME_YES" == true ]]; then AUTO_UPDATE=yes; return 0; fi
+
+  echo
+  print_color "blue" "🔄 Automatic updates"
+  print_color "gray" "   New PayRam releases install by themselves about a day after they come out."
+  print_color "gray" "   PayRam is backed up first, and goes back to the version you had if the new one does not start."
+  print_color "gray" "   A release that needs your attention always waits for you. Change this any time in Settings."
+  local answer
+  while true; do
+    if ! read -e -p "Install new releases automatically? [Y/n]: " answer; then return 0; fi
+    case "$(tr '[:upper:]' '[:lower:]' <<<"$answer")" in
+      ""|y|yes) AUTO_UPDATE=yes; return 0 ;;
+      n|no) return 0 ;;
+      *) print_color "red" "Please answer y or n" ;;
+    esac
+  done
+}
+
+# turn_on_auto_update: gives the installed updater the answer. PayRam already
+# runs, so a failure is a note, never a failed install.
+turn_on_auto_update() {
+  if [[ "${AUTO_UPDATE:-no}" != yes ]]; then return 0; fi
+  if "${UPDATER_BIN:-/usr/local/bin/payram-updater}" auto-update on >/dev/null 2>&1; then
+    print_color "green" "   ✅ Automatic updates are on"
+  else
+    log "WARN" "Automatic updates could not be turned on. Turn them on in the dashboard under Settings, or run: sudo payram-updater auto-update on"
+  fi
+  echo
+}
+
 # install_updater_or_warn: after an update, PayRam is already running on the
 # new version and an older updater keeps updating it, so a failed updater
 # install is a warning (with the command to run) and the update still succeeds.
@@ -5383,6 +5429,12 @@ OPTIONAL CONTAINER SETTINGS (environment; saved in config.env and kept on update
                                            the pre-v3.14 all-interfaces behaviour)
     PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS   Allow webhooks to private addresses
     PAYRAM_GEO_LOOKUP_URL                  IP lookup service URL
+
+AUTOMATIC UPDATES:
+    A new install asks whether new releases may install by themselves. PAYRAM_AUTO_UPDATE=yes or
+    no answers it; with --unattended they stay off unless it is yes. An update never changes the
+    setting. Later: Settings in the dashboard, or sudo payram-updater auto-update on|off|status
+
     Plain sudo drops these; pass them through env, for example:
       sudo env PAYRAM_API_LISTEN=0.0.0.0 bash -c 'bash <(curl -fsSL $PAYRAM_REMOTE_URL) --update'
 
@@ -5767,6 +5819,7 @@ main() {
   configure_database
   configure_ssl
   configure_port_mapping
+  ask_auto_update
 
   # Step 5: Generate hot wallet encryption key
   show_progress 9 10 "Setting up hot wallet encryption (AES-256)"
@@ -5783,6 +5836,7 @@ main() {
   warn_database_tls
   log "INFO" "SSL Path: ${SSL_CERT_PATH:-Not configured}"
   log "INFO" "Port Mapping: ${PRIMARY_PORT_MAPPING:-80:80}"
+  log "INFO" "Automatic updates: $AUTO_UPDATE"
   echo
   
   print_color "yellow" "🔐 Security Architecture:"
@@ -5817,7 +5871,8 @@ main() {
     # so a failure ends the run non-zero, after the notices below.
     local updater_installed=true
     install_payram_updater || updater_installed=false
-  sync_updater_database_ca
+    sync_updater_database_ca
+    if [[ "$updater_installed" == true ]]; then turn_on_auto_update; fi
 
     # Show firewall notice with AI prompt
     display_firewall_notice
