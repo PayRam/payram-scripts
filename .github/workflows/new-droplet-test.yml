@@ -11,3 +11,19 @@ jobs:
       - uses: actions/checkout@v7
         with: { repository: PayRam/payram-digitalocean, ref: dev/droplet-standard-install, path: droplet-repo }
       - run: sudo bash tests/server/new-droplet.sh
+  live:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-22.04, ubuntu-24.04] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - run: |
+          cat > t.sh <<'T'
+          healthy() { for _ in $(seq 120); do curl -fsS -m 5 http://127.0.0.1/api/v1/health 2>/dev/null | grep -q '"status":"ok"' && return 0; sleep 1; done; return 1; }
+          ck() { if "${@:2}" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; bad=1; fi; }
+          sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --mainnet --unattended --tag=3.13.0' </dev/null >a.log 2>&1; ck "live install of 3.13.0" test $? = 0
+          ck "healthy" healthy; ck "updater runs" systemctl is-active --quiet payram-updater
+          sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --update --yes' </dev/null >b.log 2>&1; ck "live --update to the newest" test $? = 0
+          ck "healthy" healthy; curl -s http://127.0.0.1/api/v1/version; echo
+          [ -z "$bad" ] || { tail -20 a.log b.log; exit 1; }
+          T
+          bash t.sh

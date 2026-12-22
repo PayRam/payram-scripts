@@ -7,12 +7,11 @@ version() { curl -s http://127.0.0.1/api/v1/version; }
 BOOT=/var/lib/cloud/scripts/per-instance/001-payram-first-boot.sh
 echo "--- building the image ($(. /etc/os-release; echo "$PRETTY_NAME") $(uname -m))"
 cp -r droplet-repo/files/. /; mkdir -p /opt/payram
-# The installer as it goes live, where payram.com's would be.
-sed "s#https://payram.com/setup_payram.sh#file://$PWD/setup_payram.sh#" droplet-repo/scripts/payram-prep.sh > prep.sh
+cp droplet-repo/scripts/payram-prep.sh prep.sh
 apt-get install -y -q ufw postgresql-client >/dev/null 2>&1
 bash prep.sh > prep.log 2>&1; code=$?; check "the image builds with this installer" test "$code" = 0; [ "$code" = 0 ] || tail -5 prep.log
 # As cloud-init runs it: root, no terminal, no sudo.
-boot() { systemd-run --quiet --wait --pipe --setenv=PAYRAM_SETUP_URL="file://$PWD/setup_payram.sh" "$@" bash "$BOOT"; }
+boot() { systemd-run --quiet --wait --pipe "$@" bash "$BOOT"; }
 echo "--- first boot, with the managed database"
 docker run -d --name db -e POSTGRES_PASSWORD='do_Pa$$:w0rd' -e POSTGRES_USER=doadmin -e POSTGRES_DB=defaultdb -p 25060:5432 -v "$PWD/tls:/tls" postgres:17 sh -c 'mkdir -p /c; openssl version >/dev/null 2>&1 || (apt-get update && apt-get install -y openssl) >/dev/null 2>&1; openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=db -keyout /c/k -out /c/c 2>/dev/null; chown -R postgres /c; chmod 600 /c/k; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/c/c -c ssl_key_file=/c/k' >/dev/null
 ip="$(ip -4 addr show docker0 | sed -n 's/.*inet \([0-9.]*\).*/\1/p')"; ufw allow in on docker0 >/dev/null
