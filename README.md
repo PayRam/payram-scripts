@@ -280,7 +280,8 @@ For `verify-full` (or `verify-ca`) with a database whose certificate comes from 
 private CA (RDS, Cloud SQL, DigitalOcean, Supabase), copy the CA certificate (PEM)
 to `~/.payram-core/tls/db-ca.crt` (the data folder, kept by every update). PayRam's
 connection, this installer's pre-update backup and the updater's backup all use it.
-Put it there before installing (or before `--update`). With the file and
+PayRam 3.15 and later read it; older versions connect encrypted (`require`) without
+checking the certificate. Put it there before installing (or before `--update`). With the file and
 `require`, the certificate chain is checked too (`verify-ca`). The installer
 also adds one marked `PGSSLROOTCERT` line to `/etc/payram/updater.env`, so the
 updater's backups check the database the same way, with any updater version.

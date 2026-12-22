@@ -2185,6 +2185,99 @@ test_adding_a_certificate_publishes_443() {
   expect_output "Port 443 is in use"
 }
 
+# The data folder is on a disk of its own: nothing of it moves to the backup's disk.
+test_way_back_with_the_data_on_another_disk() {
+  new_update_case back-other-disk
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
+  if [[ -d "$HOME_DIR/.payram-backups/$(basename "$(ls -d "$HOME_DIR/.payram-backups"/*/ | tail -1)")/data/db/postgres" ]]; then pass; else fail "the backup was moved, not copied"; fi
+
+  # The database folder is a link to that disk.
+  new_update_case back-linked-disk
+  mv "$HOME_DIR/.payram-core/db/postgres" "$CASE_DIR/disk"; ln -s "$CASE_DIR/disk" "$HOME_DIR/.payram-core/db/postgres"
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+  if grep -rq "changed by" "$HOME_DIR/.payram-backups"/*/data-of-failed-version; then pass; else fail "what the failed version wrote was not kept"; fi
+
+  # No room for what the failed version wrote: that goes, the data comes back.
+  new_update_case back-other-disk-full
+  FAKE_UNHEALTHY=payramapp/payram:3.14.0 FAKE_RUN_WRITES="$(db_file)" run_setup 'disk_of() { case "$1" in *.payram-backups*) echo a ;; *) echo b ;; esac; }; HEALTH_WAIT_MINUTES=1; docker() { if [[ "$1" == run ]]; then export FAKE_DF_FREE_KB=10; fi; command docker "$@"; }; update_payram_container' "1\n\n" 3.14.0
+  expect_back_on_312
+  expect_db "my payments"
+}
+
+# HTTPS is configured but its certificate files are gone: PayRam serves HTTP, and
+# a version that works is not taken for one that failed.
+test_update_counts_http_when_the_certificate_is_gone() {
+  new_update_case https-files-gone
+  set_config SSL_CERT_PATH /etc/letsencrypt/live/gone.example.com; set_config SSL_MODE custom
+  run_setup 'docker() { if [[ "$*" == *https://localhost* ]]; then return 1; fi; command docker "$@"; }; HEALTH_WAIT_MINUTES=1; update_payram_container' "1\n\n" 3.14.0
+  expect_rc 0
+  expect_container payramapp/payram:3.14.0 running
+}
+
+# An update never makes a new install key: the data needs the one it has.
+test_update_takes_the_install_key_from_the_container_or_stops() {
+  local key_file
+  new_update_case key-in-container-only; key_file="$HOME_DIR/$KEYS_REL/install.key"
+  set_config AES_KEY ""; rm -f "$key_file"; echo "AES_KEY=the-running-key" > "$STATE/container/env"
+  run_update "1\n\n" 3.14.0
+  expect_rc 0
+  if [[ "$(cat "$key_file")" == the-running-key ]]; then pass; else fail "install.key is not the running key"; fi
+
+  new_update_case key-nowhere; key_file="$HOME_DIR/$KEYS_REL/install.key"
+  set_config AES_KEY ""; rm -f "$key_file"; : > "$STATE/container/env"
+  run_update "1\n\n" 3.14.0
+  expect_rc 1
+  expect_output "install key was not found"
+  expect_not_called '^docker (stop|rm|run|rename)'
+  if [[ -e "$key_file" ]]; then fail "a new key was made"; else pass; fi
+}
+
+# config.env has another database password than PayRam runs with.
+test_update_tries_a_saved_password_that_differs() {
+  external_case saved-password-wrong require
+  echo "POSTGRES_PASSWORD=the-real-one" >> "$STATE/container/env"; fake_psql none
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "the saved one does not work"
+  expect_not_called '^docker (stop|rm|run|rename)'
+
+  external_case saved-host-wrong require
+  printf 'POSTGRES_HOST=other.example.com\nPOSTGRES_PASSWORD=test-db-password\n' > "$STATE/container/env"; fake_psql none
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 1
+  expect_output "the saved one does not work"
+
+  external_case saved-password-changed require
+  echo "POSTGRES_PASSWORD=the-old-one" >> "$STATE/container/env"
+  add_image payramapp/payram:3.14.1; add_image_version payramapp/payram:3.14.1 3.14.1
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.14.1
+  expect_rc 0
+}
+
+# A new install with a private CA on a version that does not read the file yet.
+test_new_install_with_a_ca_file_before_3_15() {
+  new_case new-install-ca-3.14
+  add_image payramapp/payram:3.14.0; add_image_version payramapp/payram:3.14.0 3.14.0
+  data_folder_ca
+  run_setup 'IMAGE_TAG=3.14.0; DB_HOST=db.example.com; DB_PORT=5432; DB_NAME=n; DB_USER=u; DB_PASSWORD=p; get_payram_directories; POSTGRES_SSLMODE=verify-full; check_database_with_new_image new-install; echo "MODE=$POSTGRES_SSLMODE"' ""
+  expect_output "MODE=require"
+  expect_output "does not check its certificate"
+}
+
+# A colon or a backslash in the password reaches psql as it is.
+test_database_password_with_colon_and_backslash() {
+  new_case pgpass; fake_psql prefer
+  printf '#!/bin/bash\ncat "$PGPASSFILE" > "%s"\n' "$CASE_DIR/pgpass" > "$CASE_DIR/bin/psql"
+  run_setup 'get_payram_directories; POSTGRES_SSLMODE=prefer; DB_HOST=h; DB_PORT=5432; DB_NAME=n; DB_USER=u; DB_PASSWORD="a:b\\c"; test_postgres_connection' ""
+  expect_rc 0
+  if [[ "$(cat "$CASE_DIR/pgpass")" == 'h:5432:n:u:a\:b\\c' ]]; then pass; else fail "pgpass: $(cat "$CASE_DIR/pgpass")"; fi
+}
+
 # The data from before an update could not be put back: PayRam stays stopped
 # rather than run the old version on the new version's database.
 test_undo_never_starts_on_half_restored_data() {
@@ -2196,6 +2289,26 @@ test_undo_never_starts_on_half_restored_data() {
   run_update "y\n1\n\n" 3.14.0
   expect_rc 1
   expect_not_called '^docker run'
+}
+
+# Nor does the HTTPS menu start PayRam on it.
+test_https_menu_refuses_half_restored_data() {
+  new_update_case ssl-half-restored
+  echo /somewhere > "$HOME_DIR/.payraminfo/.putting-data-back"
+  run_setup 'get_payram_directories; load_configuration; reconfigure_container' ""
+  expect_rc 1
+  expect_not_called '^docker (stop|rm|run|start)'
+}
+
+# Reset shows what it deletes and does nothing without the word.
+test_reset_asks_first() {
+  new_update_case reset-no
+  run_setup 'reset_payram_environment || true' "no\nno\n"
+  expect_output "permanently delete ALL PayRam data"
+  expect_output ".payram-backups"
+  expect_no_output "unbound variable"
+  expect_not_called '^docker (stop|rm)'
+  expect_db "my payments"
 }
 
 # No cron is a warning, never the end of an install.
