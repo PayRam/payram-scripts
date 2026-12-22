@@ -1291,12 +1291,14 @@ warn_database_tls() {
 # database_probe MODE [without-ca]: can PayRam reach its external database
 # with MODE (and the data folder's CA certificate, for a mode that verifies)?
 # Asked inside the running PayRam container when there is one: it reaches the
-# database by definition, with PayRam's own client. Else from this host.
+# database by definition. psql, so not the last word: see
+# check_database_with_new_image. Else from this host.
 CONTAINER_DATABASE_CA="/root/payram/$DATABASE_CA_REL"
 database_probe() {
   local mode="$1" skip="${2:-}" ca_args=()
   if payram_container_running; then
-    if ! sslmode_allows_plaintext "$mode"; then
+    # A CA file of the container's own wins in PayRam too.
+    if ! sslmode_allows_plaintext "$mode" && [[ -z "$(detect_container_env_value PGSSLROOTCERT)" ]]; then
       if [[ "$skip" != without-ca ]] && usable_database_ca; then
         ca_args=(-e "PGSSLROOTCERT=$CONTAINER_DATABASE_CA")
       elif [[ "$mode" == verify-* ]]; then
@@ -1338,7 +1340,7 @@ check_database_tls_before_update() {
     POSTGRES_SSLMODE="$current"
     wanted="$current"
   fi
-  if [[ "$wanted" == "${current:-$wanted}" ]] && { sslmode_allows_plaintext "$wanted" || [[ ! -e "$ca" && ! -L "$ca" ]]; }; then
+  if [[ "$wanted" == "${current:-prefer}" ]] && { sslmode_allows_plaintext "$wanted" || [[ ! -e "$ca" && ! -L "$ca" ]]; }; then
     return 0
   fi
   if ! sslmode_allows_plaintext "$wanted" && [[ ( -e "$ca" || -L "$ca" ) ]] && ! usable_database_ca; then
@@ -2121,13 +2123,20 @@ image_predates_key_file() {
 # Every version gate in this script compares against this one value, and
 # payram-updater uses the same one.
 SECURITY_RELEASE_VERSION="3.14.0"
+# The first version whose `payram check-database` tests its own connection.
+DATABASE_CHECK_VERSION="3.15.0"
 
 # True when the x.y.z version is older than SECURITY_RELEASE_VERSION.
 version_predates_security_release() {
+  version_is_below "$1" "$SECURITY_RELEASE_VERSION"
+}
+
+# version_is_below VERSION OTHER: both x.y.z.
+version_is_below() {
   local -a have want
   local i
   IFS=. read -r -a have <<< "$1"
-  IFS=. read -r -a want <<< "$SECURITY_RELEASE_VERSION"
+  IFS=. read -r -a want <<< "$2"
   for i in 0 1 2; do
     (( 10#${have[i]:-0} < 10#${want[i]:-0} )) && return 0
     (( 10#${have[i]:-0} > 10#${want[i]:-0} )) && return 1
@@ -2425,12 +2434,16 @@ generate_aes_key() {
 #   PAYRAM_GEO_LOOKUP_URL                 IP lookup service
 #   POSTGRES_SSLMODE                      TLS of the database connection (a new
 #                                         external database: require; bundled: prefer)
+#   PGSSLROOTCERT                         CA file inside the container, for a container
+#                                         made by hand (tls/db-ca.crt needs no setting)
 # Where a value comes from, first match wins: the environment of this run
 # (use `sudo env NAME=value ./setup_payram.sh ...`: plain sudo drops it),
 # config.env (saved by every run, so updates and the SSL wizard keep it), the
 # existing container (e.g. after a dashboard update). Values go to docker by
 # name, never on the command line: a lookup URL can carry a token.
-PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN POSTGRES_SSLMODE)
+PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN POSTGRES_SSLMODE PGSSLROOTCERT)
+# The server's own PGSSLROOTCERT is a path on the server, not in the container.
+unset PGSSLROOTCERT
 # The environment this script was started with: load_configuration sources
 # config.env afterwards, which would otherwise overwrite it.
 for _name in "${PASSTHROUGH_ENV_VARS[@]}"; do
@@ -2469,6 +2482,8 @@ is_valid_passthrough_value() {
       pattern='^https?://[][A-Za-z0-9._~:/?#@%&=+,;{}-]+$' ;;
     POSTGRES_SSLMODE)
       pattern="^(${DATABASE_SSLMODES// /|})$" ;;
+    PGSSLROOTCERT)
+      pattern='^(system|/[A-Za-z0-9._/-]+)$' ;;
     *)
       return 1 ;;
   esac
@@ -2570,6 +2585,7 @@ DB_NAME="$(config_value "${DB_NAME:-payram}")"
 DB_USER="$(config_value "${DB_USER:-payram}")"
 DB_PASSWORD="$(config_value "${DB_PASSWORD:-}")"
 POSTGRES_SSLMODE="$(config_value "${POSTGRES_SSLMODE:-prefer}")"
+PGSSLROOTCERT="$(config_value "${PGSSLROOTCERT:-}")"
 
 # SSL Configuration
 SSL_CERT_PATH="$(config_value "${SSL_CERT_PATH:-}")"
@@ -3161,6 +3177,8 @@ deploy_payram_container() {
     find "$PAYRAM_CORE_DIR" -path "$PAYRAM_CORE_DIR/keys" -prune -o \
       -exec chown -h "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" {} +
   fi
+
+  check_database_with_new_image new-install || return 1
 
   # Before the start: if that fails, --update goes on from here.
   save_configuration || return 1
@@ -3900,6 +3918,54 @@ update_payram_container() {
 # failed download leaves PayRam as it was: a same-version recreate uses the
 # local image and downloads it only when it is missing; a version change
 # always downloads. Old images are removed only after the new container runs.
+# connect_with_new_image: does PayRam in the image about to run reach its
+# external database? It asks PayRam's own database client, as PayRam's own user:
+# psql accepts certificates PayRam refuses (a name only in the CN), and root
+# reads a CA file PayRam cannot. Prints PayRam's reason when it does not.
+connect_with_new_image() {
+  local image="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}" name env_args=()
+  for name in POSTGRES_SSLMODE PGSSLROOTCERT; do
+    if [[ -n "${!name:-}" ]]; then env_args+=(-e "$name"); fi
+  done
+  (
+    export POSTGRES_PASSWORD="$DB_PASSWORD" POSTGRES_SSLMODE PGSSLROOTCERT
+    docker run --rm --name payram-database-check --user payram --entrypoint /payram \
+      ${env_args[@]+"${env_args[@]}"} -e POSTGRES_PASSWORD \
+      -e POSTGRES_HOST="$DB_HOST" -e POSTGRES_PORT="$DB_PORT" \
+      -e POSTGRES_DATABASE="$DB_NAME" -e POSTGRES_USERNAME="$DB_USER" \
+      -v "$PAYRAM_CORE_DIR":/root/payram:ro --tmpfs /root/payram/log:mode=1777 \
+      "$image" check-database 2>&1 >/dev/null
+  ) | grep -a '^check-database: ' | sed 's/^check-database: //' | head -1
+  return "${PIPESTATUS[0]}"
+}
+
+# check_database_with_new_image [new-install]: called once the new image is here
+# and before anything is stopped or removed. An external database has no copy to
+# go back to.
+check_database_with_new_image() {
+  local version reason
+  if database_is_bundled; then return 0; fi
+  version="$(payram_image_version "payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}")"
+  # Older versions have no such command and do not know tls/db-ca.crt.
+  if [[ -z "$version" ]] || version_is_below "$version" "$DATABASE_CHECK_VERSION"; then return 0; fi
+  log "INFO" "Checking that PayRam $version reaches your database..."
+  if reason="$(connect_with_new_image)"; then return 0; fi
+  if [[ "${1:-}" == new-install && -z "${INVOKED_POSTGRES_SSLMODE:-}" && "$POSTGRES_SSLMODE" == verify-full ]]; then
+    # The installer chose verify-full with psql, which is less strict about names.
+    POSTGRES_SSLMODE=verify-ca
+    if connect_with_new_image >/dev/null; then
+      log "WARN" "The database's certificate is signed by your CA, but does not name $DB_HOST the way PayRam needs it (${reason:-no reason given}). PayRam connects encrypted and checks the certificate, not the name (verify-ca)."
+      return 0
+    fi
+    POSTGRES_SSLMODE=verify-full
+  fi
+  log "ERROR" "PayRam $version cannot connect to your database: ${reason:-no reason given}"
+  if payram_container_exists; then
+    log "ERROR" "Nothing was changed: PayRam keeps running as it was."
+  fi
+  return 1
+}
+
 deploy_payram_container_update() {
   local is_same_version="${1:-false}"
   local image="payramapp/payram:${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
@@ -3940,6 +4006,7 @@ deploy_payram_container_update() {
   fi
 
   carry_api_listen_for_published_api
+  check_database_with_new_image || return 1
 
   # Going below v3.14: prepare the data for the older version before anything is
   # stopped. Only a running v3.14+ container to a target KNOWN to be older.
@@ -4065,6 +4132,8 @@ deploy_payram_container_update() {
 # Recreate PayRam container with updated env — data is NEVER deleted (no docker rm -v)
 reconfigure_container() {
   log "INFO" "Recreating PayRam container with updated configuration..."
+  # As an update does: never a weaker connection than PayRam runs with now.
+  check_database_tls_before_update || return 1
 
   # Save the install key to keys/install.key before anything is stopped.
   persist_install_key || return 1
@@ -5162,12 +5231,19 @@ ask_auto_update() {
 # older updater does not know the command, and there it is off anyway.
 apply_auto_update() {
   local updater="${UPDATER_BIN:-/usr/local/bin/payram-updater}"
+  local answer
   if [[ "${AUTO_UPDATE:-no}" != yes ]]; then
-    "$updater" auto-update off >/dev/null 2>&1 || true
+    if ! "$updater" auto-update off >/dev/null 2>&1 && "$updater" auto-update status 2>/dev/null | grep -q "^Automatic updates: on"; then
+      log "WARN" "Automatic updates are still on from an earlier install and could not be turned off. Run: sudo payram-updater auto-update off"
+    fi
     return 0
   fi
-  if "$updater" auto-update on >/dev/null 2>&1; then
-    print_color "green" "   ✅ Automatic updates are on"
+  if answer="$("$updater" auto-update on 2>/dev/null)"; then
+    if grep -q "untrusted_policy" <<<"$answer"; then
+      log "WARN" "Automatic updates are on, but this updater cannot confirm PayRam's list of versions, so nothing installs by itself yet. See: payram-updater auto-update status"
+    else
+      print_color "green" "   ✅ Automatic updates are on"
+    fi
   else
     log "WARN" "Automatic updates could not be turned on. Turn them on in the dashboard under Settings, or run: sudo payram-updater auto-update on"
   fi

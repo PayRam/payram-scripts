@@ -2290,6 +2290,20 @@ test_auto_update_is_turned_on() {
   expect_rc 0
   if [[ "$(cat "$CASE_DIR/updater-args")" == "auto-update off" ]]; then pass; else fail "after a no the updater was asked: $(cat "$CASE_DIR/updater-args")"; fi
 
+  # The updater says what it is worth: "on" alone would be a false promise.
+  new_case auto-update-untrusted
+  printf '#!/bin/bash\nprintf "Automatic updates: on\\nStatus:            untrusted_policy\\n"\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
+  expect_rc 0
+  expect_output "nothing installs by itself yet"
+  expect_no_output "✅ Automatic updates are on"
+
+  new_case auto-update-no-is-not-lost
+  printf '#!/bin/bash\n[ "$2" = off ] && exit 1\necho "Automatic updates: on"\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
+  UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=no; apply_auto_update' ""
+  expect_rc 0
+  expect_output "still on from an earlier install"
+
   new_case auto-update-older-updater
   printf '#!/bin/bash\necho "Unknown command: $1" >&2; exit 1\n' > "$CASE_DIR/bin/payram-updater"; chmod +x "$CASE_DIR/bin/payram-updater"
   UPDATER_BIN="$CASE_DIR/bin/payram-updater" run_setup 'AUTO_UPDATE=yes; apply_auto_update' ""
@@ -2304,6 +2318,85 @@ test_update_never_touches_auto_update() {
   local body
   body="$(sed -n '/^update_payram_container() {/,/^}/p; /^install_updater_or_warn() {/,/^}/p' "$SETUP_SCRIPT")"
   if grep -q 'auto_update' <<<"$body"; then fail "the update path touches automatic updates"; else pass; fi
+}
+
+# PayRam's own client has the last word on the database, before the working
+# container is touched: psql takes certificates PayRam refuses.
+test_update_asks_payrams_own_database_client() {
+  local new_image="payramapp/payram:3.15.0"
+  external_case tls-own-client-refuses verify-full
+  data_folder_ca
+  add_image "$new_image"; add_image_version "$new_image" 3.15.0
+  FAKE_DATABASE_ACCEPTS="require" run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
+  expect_rc 1
+  expect_output "PayRam 3.15.0 cannot connect to your database: failed to connect: x509: certificate relies on legacy Common Name"
+  expect_output "Nothing was changed: PayRam keeps running as it was."
+  expect_not_called "^docker (stop|rm|rename|restart)"
+  expect_container_env POSTGRES_SSLMODE verify-full
+  expect_called "^docker run --rm --name payram-database-check --user payram "
+
+  external_case tls-own-client-accepts verify-full
+  data_folder_ca
+  add_image "$new_image"; add_image_version "$new_image" 3.15.0
+  run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE verify-full
+
+  # An older image has no such command.
+  external_case tls-own-client-older-image verify-full
+  data_folder_ca
+  run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_not_called "check-database"
+}
+
+# A new install that chose verify-full with psql steps down to verify-ca when the
+# certificate does not name the server the way PayRam needs; a mode that was
+# asked for is never changed.
+test_new_install_steps_down_to_what_payram_accepts() {
+  local check='IMAGE_TAG=3.15.0; DB_HOST=db.example.com; DB_PORT=5432; DB_NAME=payram; DB_USER=payram; DB_PASSWORD=secret; POSTGRES_SSLMODE=verify-full; check_database_with_new_image new-install && rc=0 || rc=$?; echo "RC=$rc MODE=$POSTGRES_SSLMODE"'
+  new_case tls-new-cn-only
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  FAKE_DATABASE_ACCEPTS="verify-ca require" run_setup "$check" ""
+  expect_output "RC=0 MODE=verify-ca"
+  expect_output "checks the certificate, not the name"
+  new_case tls-new-asked-for
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  FAKE_DATABASE_ACCEPTS="verify-ca require" run_setup "INVOKED_POSTGRES_SSLMODE=verify-full; $check" ""
+  expect_output "RC=1 MODE=verify-full"
+}
+
+# A container made by hand can name its own CA file; it is kept, and the
+# server's own PGSSLROOTCERT is never taken for it.
+test_containers_own_ca_setting_is_kept() {
+  external_case tls-own-pgsslrootcert verify-full
+  printf 'PGSSLROOTCERT=/root/payram/rds.pem\n' >> "$STATE/container/env"
+  add_image payramapp/payram:3.15.0; add_image_version payramapp/payram:3.15.0 3.15.0
+  PGSSLROOTCERT=/etc/ssl/host.pem run_setup 'tcp_check() { :; }; update_payram_container' "1\n\n" 3.15.0
+  expect_rc 0
+  expect_container_env PGSSLROOTCERT /root/payram/rds.pem
+  expect_config PGSSLROOTCERT /root/payram/rds.pem
+  if grep -q 'PGSSLROOTCERT=/root/payram/rds.pem' "$STATE/database-check-env"; then pass; else fail "the check ran with: $(cat "$STATE/database-check-env")"; fi
+}
+
+# A container without POSTGRES_SSLMODE runs on prefer: asking for require is a
+# change, and is tried first.
+test_new_mode_is_tried_when_the_container_has_none() {
+  external_case tls-preflight-container-without-mode prefer
+  printf 'POSTGRES_HOST=db.example.com\n' > "$STATE/container/env"
+  fake_psql prefer
+  POSTGRES_SSLMODE=require PATH="$CASE_DIR/bin:$PATH" run_setup 'tcp_check() { :; }; update_payram_container' "2\n\n" 3.14.0
+  expect_rc 1
+  expect_output "turn on TLS (SSL) at the database first. Nothing was changed."
+  expect_not_called "^docker (stop|rm|run|restart)"
+}
+
+# The SSL wizard recreates the container too: never with a weaker connection.
+test_ssl_wizard_keeps_the_stronger_mode() {
+  external_case tls-wizard-keeps-mode require
+  set_config POSTGRES_SSLMODE prefer
+  run_setup 'get_payram_directories; load_configuration >/dev/null; reconfigure_container' ""
+  expect_rc 0
+  expect_container_env POSTGRES_SSLMODE require
 }
 
 TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')

@@ -53,6 +53,9 @@ policy '.sequence=2'; cp "$work/policy.json" "$work/published.json"
 expect good "unchanged since it was published" "" "$work/published.json"
 policy '.schema_version=2';                                  expect bad  "changed with the same sequence" "not above" "$work/published.json"
 policy '.sequence=3';                                        expect good "changed with a higher sequence" "" "$work/published.json"
+# A release pulled back: gone from the lists, latest back, sequence up.
+policy '.sequence=3 | .releases=["3.15.1"]+.releases | .latest="3.15.1" | .release_info["3.15.1"]=.release_info["3.15.0"]'; cp "$work/policy.json" "$work/published.json"
+policy '.sequence=4';                                        expect good "a release pulled back" "" "$work/published.json"
 echo '{"latest":"3.14.0"}' > "$work/published.json"
 policy .;                                                    expect good "the published file has no sequence yet" "" "$work/published.json"
 
