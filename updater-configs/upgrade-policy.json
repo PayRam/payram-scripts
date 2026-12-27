@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "sequence": 1,
+  "sequence": 2,
   "latest": "3.14.1",
   "updater_api_init_version": "1.9.6",
-  "updater_latest": "v0.4.1",
+  "updater_latest": "v0.5.0",
   "arch_support": {
     "arm64": "1.9.1"
   },
