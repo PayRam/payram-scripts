@@ -29,6 +29,11 @@
 # answers its health check), FAKE_DUMP_FAIL (pg_dump fails),
 # FAKE_RUN_WRITES=<file> (the new container writes to that file, like a migration).
 #
+# /api/v1/member/root/exist (docker exec payram wget): the first account exists
+# when $FAKE_DOCKER_STATE/owner does. Sign-up needs the setup key when the container
+# has a PAYRAM_SETUP_KEY_HASH and its image is not known to be older than 3.14.0;
+# FAKE_NO_SETUP_KEY makes an image whose version cannot be told an old one.
+#
 # A container renamed to payram-previous lives in previous/ instead of container/.
 set -u
 st="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE is not set}"
@@ -235,6 +240,18 @@ case "${1:-}" in
     fi
     [[ -f "$ct/running" ]] || { echo "Error response from daemon: container payram is not running" >&2; exit 1; }
     if [[ "$(cat "$ct/image")" == "${FAKE_UNHEALTHY:-none}" ]]; then echo "  HTTP/1.1 502 Bad Gateway" >&2; exit 1; fi
+    if [[ "$*" == *"/api/v1/member/root/exist" ]]; then
+      if [[ -n "${FAKE_NO_SETUP_KEY:-}" ]] || ! container_has_rollback_commands; then
+        if [[ -f "$st/owner" ]]; then echo '{"exist":true}'; else echo '{"exist":false}'; fi
+      elif [[ -f "$st/owner" ]]; then
+        echo '{"exist":true,"setupKeyRequired":false}'
+      elif grep -q '^PAYRAM_SETUP_KEY_HASH=.' "$ct/env"; then
+        echo '{"exist":false,"setupKeyRequired":true}'
+      else
+        echo '{"exist":false,"setupKeyRequired":false}'
+      fi
+      exit 0
+    fi
     echo "  HTTP/1.1 200 OK" >&2; exit 0 ;;
   *) exit 0 ;;
 esac

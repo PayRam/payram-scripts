@@ -130,6 +130,7 @@ Set these for non-interactive or scripted runs. For agents, prefer env-driven, n
 | `PAYRAM_EMAIL` | auto-created | Root user email; auto-defaults on first setup, saved to `.payraminfo/root-credentials.env` (600). Change in dashboard |
 | `PAYRAM_PASSWORD` | auto-created | Root password; auto-generated on first setup, same file. Change in dashboard |
 | `PAYRAM_PROJECT_NAME` | `Default Project` | Project name on setup |
+| `PAYRAM_SETUP_KEY` | read from `.payraminfo/setup-key` when PayRam runs on this server | The setup key (`pr_setup_…`) or the whole sign-up link. A new PayRam (3.14 or later) lets only its holder create the first account. See it with `setup_payram.sh --show-setup-key` |
 | `PAYRAM_PAYMENT_EMAIL` | — | Customer email for payment link |
 | `PAYRAM_PAYMENT_AMOUNT` | `10` | Amount in USD for payment link |
 | `PAYRAM_CUSTOMER_ID` | from signin | Usually from token file after signin |
@@ -356,6 +357,7 @@ admin/setup APIs; **API key** for merchant payment APIs and the MCP.
 ## Agent automation tips
 
 - Credentials are optional: first `setup` auto-creates root credentials (saved 600 to `.payraminfo/root-credentials.env`; change in dashboard) and later `signin` re-reads them. Set `PAYRAM_EMAIL`/`PAYRAM_PASSWORD` only to pin your own.
+- The first `setup` signs up with the setup key, deletes the saved copy, then makes its own agent key (setup access, 30 days) and saves it 600 to `.payraminfo/agent-key.env` as `PAYRAM_BASE_URL` and `PAYRAM_AGENT_KEY`. The key stops when the first account's password changes; make a new one in the dashboard, under AI agents.
 - Use `PAYRAM_WALLET_CHOICE=1` and `PAYRAM_WALLET_QUIET=1` to avoid wallet prompts.
 - For SCW, set `PAYRAM_SCW_MIN_BALANCE_ETH` to a known safe threshold if your RPC has delayed balance reporting.
 - When using Docker node runtime, ensure Docker is running and has access to host networking.
