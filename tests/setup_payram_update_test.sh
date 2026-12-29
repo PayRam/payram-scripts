@@ -3072,6 +3072,111 @@ test_new_setup_key() {
   expect_not_called "^docker (stop|rm|run)"
 }
 
+# cut_off_after FUNCTION: the connection is lost right after FUNCTION has run.
+cut_off_after() { printf 'eval "real_$(declare -f %s)"; %s() { real_%s "$@"; exit 130; }; ' "$1" "$1" "$1"; }
+# expect_only_a_working_link: a link in the output has the key PayRam runs with.
+expect_only_a_working_link() {
+  local key
+  key="$(grep -o -E "#setup=$SETUP_KEY_PATTERN" "$CASE_DIR/out" | head -1)"; key="${key#*=}"
+  if [[ -z "$key" ]] || { [[ -f "$STATE/container/running" ]] && grep -q -x -F "PAYRAM_SETUP_KEY_HASH=$(sha256_of "$key")" "$STATE/container/env"; }; then
+    pass
+  else
+    fail "shows a link that PayRam refuses"
+  fi
+}
+
+# --new-setup-key cut off after each of its steps: --show-setup-key shows a link
+# that works, or says what to run; that command then leads to one.
+test_new_setup_key_cut_off() {
+  local step stub want
+  local main_with="check_privileges() { :; }; init_logging() { :; }; $HAS_PUBLIC_IP main"
+  while IFS='|' read -r step want; do
+    new_locked_case "setup-key-cut-off-$step"
+    case "$step" in
+      docker-rm) stub='docker() { command docker "$@" || return; if [[ "$1" == rm ]]; then exit 130; fi; }; ' ;;
+      # Right before the next step (bash 3.2 cannot copy save_configuration).
+      save_configuration) stub='reconfigure_container() { exit 130; }; ' ;;
+      *) stub="$(cut_off_after "$step")" ;;
+    esac
+    run_setup "$stub $HAS_PUBLIC_IP new_setup_key" ""
+    expect_rc 130
+    run_setup "$HAS_PUBLIC_IP show_setup_key || exit 1" ""
+    expect_only_a_working_link
+    expect_no_output "not saved on this server"
+    case "$want" in
+      old) expect_output "#setup=$SAVED_SETUP_KEY" ;;
+      new) expect_output "#setup=pr_setup_"; expect_no_output "$SAVED_SETUP_KEY" ;;
+      *)
+        expect_rc 1
+        expect_no_output "#setup="
+        expect_output "$want"
+        # --new-setup-key names the same way out.
+        run_setup "new_setup_key || exit 1" ""
+        expect_rc 1
+        expect_output "$want" ;;
+    esac
+    # An update takes over the new key, from every one of these states.
+    run_setup "$main_with --update --unattended --tag=3.14.0" ""
+    expect_rc 0
+    run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+    expect_only_a_working_link
+    expect_output "#setup=pr_setup_"
+    # And so does the command itself.
+    run_setup "$HAS_PUBLIC_IP new_setup_key" ""
+    expect_rc 0
+    expect_only_a_working_link
+    expect_output "#setup=pr_setup_"
+    if [[ -e "$(setup_key_file).next" ]]; then fail "the new key was not put in place"; else pass; fi
+    expect_setup_key_kept_secret "$(cat "$(setup_key_file)")"
+  done <<'ROWS'
+save_setup_key|old
+save_configuration|old
+stop_payram|docker start payram
+docker-rm|--update
+run_payram_container|new
+reconfigure_container|new
+ROWS
+
+  # Cut off twice: first with the new key in use, then before the next one is.
+  new_locked_case setup-key-cut-off-twice
+  run_setup "$(cut_off_after run_payram_container) new_setup_key" ""
+  run_setup "reconfigure_container() { exit 130; }; new_setup_key" ""
+  run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+  expect_only_a_working_link
+  expect_output "#setup=pr_setup_"
+
+  # A container that could not start (a taken port) has the new key.
+  new_locked_case setup-key-new-no-start
+  FAKE_RUN_FAIL=1 run_setup "new_setup_key || exit 1" ""
+  expect_rc 1
+  run_setup "$HAS_PUBLIC_IP show_setup_key || exit 1" ""
+  expect_rc 1
+  expect_no_output "#setup="
+  expect_output "PayRam is not running"
+  touch "$STATE/container/running"
+  run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+  expect_output "#setup=pr_setup_"
+  expect_only_a_working_link
+}
+
+# Docker cannot stop PayRam: no link as if there were a new key; the old one works.
+test_new_setup_key_when_docker_cannot_stop_payram() {
+  new_locked_case setup-key-new-stop-fails
+  FAKE_STOP_FAIL=1 run_setup "$HAS_PUBLIC_IP new_setup_key || exit 1" ""
+  expect_rc 1
+  expect_no_output "#setup="
+  expect_output "Docker could not restart PayRam"
+  expect_output "--new-setup-key"
+  run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+  expect_output "#setup=$SAVED_SETUP_KEY"
+
+  # The first account made in the meantime ends both keys.
+  touch "$STATE/owner"
+  run_setup "show_setup_key" ""
+  expect_no_setup_key_file
+  if [[ -e "$(setup_key_file).next" ]]; then fail "the new key was not deleted"; else pass; fi
+}
+
 # With little disk space, "no" to the question stops --new-setup-key before
 # anything changes; --show-setup-key changes nothing and does not ask.
 test_setup_key_commands_on_a_small_disk() {

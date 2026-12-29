@@ -22,6 +22,7 @@
 # Failure switches: FAKE_PULL_FAIL (pulls fail, like a Docker Hub rate limit),
 # FAKE_RUN_FAIL (the container is created but cannot start, like a taken port),
 # FAKE_RESTART_FAIL (restart/start fail), FAKE_RM_FAIL (rm fails),
+# FAKE_STOP_FAIL (stop fails and the container keeps running),
 # FAKE_PREPARE_EXIT / FAKE_PREPARE_JSON (what prepare-rollback exits with and
 # prints; default 0 and {"ok":true,"changed":true}), FAKE_PREPARE_STOPS (the
 # container is stopped after prepare-rollback, like a failure past its commit),
@@ -129,6 +130,7 @@ case "${1:-}" in
     exit 0 ;;
   stop)
     [[ -d "$ct" ]] || no_container
+    if [[ -n "${FAKE_STOP_FAIL:-}" ]]; then echo "Error response from daemon: cannot stop container: payram" >&2; exit 1; fi
     rm -f "$ct/running"; echo payram; exit 0 ;;
   start|restart)
     [[ -d "$ct" ]] || no_container
