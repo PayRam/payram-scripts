@@ -3568,6 +3568,8 @@ perform_health_check() {
 # that finds the account. It is never logged and never on a command line.
 # (payram-core: docs/features/agent-keys.md, "Install")
 SETUP_KEY_FILE_NAME="setup-key"
+# The key --new-setup-key made, until PayRam runs with it (see read_setup_key).
+NEXT_SETUP_KEY_FILE_NAME="setup-key.next"
 # How long the end of a run waits for PayRam's first start before it reports.
 SETUP_KEY_WAIT_MINUTES=3
 
@@ -3602,9 +3604,10 @@ setup_key_hash() {
   printf '%s' "$hash"
 }
 
-# Save KEY for --show-setup-key, in one step and readable by the installing user only.
+# save_setup_key KEY [FILE NAME]: for --show-setup-key, in one step and readable by
+# the installing user only.
 save_setup_key() {
-  local file="$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" tmp
+  local file="$PAYRAM_INFO_DIR/${2:-$SETUP_KEY_FILE_NAME}" tmp
   if ! (
     umask 077
     tmp="$(mktemp "$PAYRAM_INFO_DIR/.setup-key.XXXXXX")" || exit 1
@@ -3619,13 +3622,30 @@ save_setup_key() {
   fi
 }
 
-# Echo the saved setup key. Fails when there is none, or when it is not the one
-# PayRam was given.
+# Echo the saved setup key that PayRam accepts. Fails when none is saved. A key
+# from --new-setup-key takes the old one's place here, once PayRam has its hash.
 read_setup_key() {
-  local key hash
-  key="$(read_key_file "$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME")"
-  [[ -n "$key" ]] && hash="$(setup_key_hash "$key")" && [[ "$hash" == "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 1
-  printf '%s' "$key"
+  local name key hash wanted="${PAYRAM_SETUP_KEY_HASH:-}"
+  # The container's own hash, not config.env's: --new-setup-key saves the new one
+  # there first, and until the container is replaced PayRam knows only the old key.
+  if payram_container_exists; then wanted="$(detect_container_env_value PAYRAM_SETUP_KEY_HASH)"; fi
+  for name in "$SETUP_KEY_FILE_NAME" "$NEXT_SETUP_KEY_FILE_NAME"; do
+    key="$(read_key_file "$PAYRAM_INFO_DIR/$name")"
+    [[ -n "$key" ]] && hash="$(setup_key_hash "$key")" && [[ "$hash" == "$wanted" ]] || continue
+    if [[ "$name" == "$NEXT_SETUP_KEY_FILE_NAME" ]]; then
+      mv -f "$PAYRAM_INFO_DIR/$name" "$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" || true
+    fi
+    printf '%s' "$key"
+    return 0
+  done
+  return 1
+}
+
+# Echo the command that starts a PayRam that does not run. Without a container
+# (a run was cut off while it replaced it), only --update makes one: of the same
+# version, because without a container a newer one would come without a backup.
+start_payram_command() {
+  if payram_container_exists; then printf 'sudo docker start payram'; else build_remote_command sudo "--update --tag=$IMAGE_TAG"; fi
 }
 
 # Ask PayRam, from inside the container (see payram_answers), about its first
@@ -3715,6 +3735,7 @@ print_signup_link() {
 # is shown only in a terminal or when asked. Never fails an install or update.
 report_setup_key() {
   local asked="" new_install="" file="$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" key=""
+  local next_file="$PAYRAM_INFO_DIR/$NEXT_SETUP_KEY_FILE_NAME"
   case "${1:-}" in
     asked) asked=true ;;
     new-install) new_install=true ;;
@@ -3730,8 +3751,8 @@ report_setup_key() {
   check_first_account
 
   if [[ "$FIRST_ACCOUNT" == exists ]]; then
-    if [[ -e "$file" ]]; then
-      rm -f "$file"
+    if [[ -e "$file" || -e "$next_file" ]]; then
+      rm -f "$file" "$next_file"
       log "INFO" "This PayRam already has its first account, so the setup key is no longer needed and was deleted. Sign in with that account."
     elif [[ -n "$asked" ]]; then
       print_color "green" "✅ This PayRam already has its first account, so there is no sign-up link. Sign in with that account."
@@ -3756,6 +3777,12 @@ report_setup_key() {
     print_color "yellow" "⚠️  PayRam does not answer yet (docker logs payram). Once it does, anyone who opens the sign-up page can create the first account. Create yours as soon as it runs: $SIGNUP_ADDRESS/signup"
     if [[ -n "$SIGNUP_ADDRESS_NOTE" ]]; then print_color "yellow" "   $SIGNUP_ADDRESS_NOTE"; fi
     return 0
+  fi
+
+  # No link while PayRam is stopped: how it is started decides which key it gets.
+  if ! payram_container_running; then
+    log "WARN" "PayRam is not running, so there is no sign-up link yet. Start it with: $(start_payram_command) - then get the link with: $(build_remote_command sudo --show-setup-key) - If it stops again, see why with: sudo docker logs payram"
+    [[ -z "$asked" ]]; return
   fi
 
   key="$(read_setup_key)" || key=""
@@ -3809,7 +3836,7 @@ new_setup_key() {
   case "$FIRST_ACCOUNT" in
     exists) report_setup_key asked; return 0 ;;
     unknown)
-      log "ERROR" "PayRam does not answer, so this cannot tell whether the first account exists. Nothing was changed. Start PayRam (docker start payram), wait a few minutes and run this again."
+      log "ERROR" "PayRam does not answer, so this cannot tell whether the first account exists. Nothing was changed. Start PayRam ($(start_payram_command)), wait a few minutes and run this again."
       return 1 ;;
   esac
   # As the SSL wizard does: the ports, the version and the database connection
@@ -3825,9 +3852,18 @@ new_setup_key() {
 
   setup_key="$(new_random_setup_key)" || return 1
   PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")" || return 1
+  # This order must stay: a run can be cut off after any line. The old key is kept
+  # until PayRam runs with the new one, and config.env gets a hash only after its key
+  # is saved. The first line keeps a new key that PayRam already runs with.
+  read_setup_key >/dev/null || true
+  save_setup_key "$setup_key" "$NEXT_SETUP_KEY_FILE_NAME" || return 1
   save_configuration || return 1
-  save_setup_key "$setup_key" || return 1
   reconfigure_container || return 1
+  # Docker could not stop or remove the old container: it still runs, with the old hash.
+  if [[ "$(detect_container_env_value PAYRAM_SETUP_KEY_HASH)" != "$PAYRAM_SETUP_KEY_HASH" ]]; then
+    log "ERROR" "Docker could not restart PayRam, so there is no new sign-up link yet. Run this again: $(build_remote_command sudo --new-setup-key)"
+    return 1
+  fi
   wait_until_payram_answers "$SETUP_KEY_WAIT_MINUTES" || true
   report_setup_key asked
 }
@@ -6322,6 +6358,24 @@ check_existing_installation() {
   echo
   
   if [[ "$container_running" == true ]]; then
+    # Before --reset and --update: an install that was cut off never showed its link.
+    # An existing first account says nothing; no answer, only while a setup key is
+    # saved. In a subshell, because config.env (for SSL_CERT_PATH) must not change
+    # this run's settings.
+    local first_account link_words=""
+    first_account="$(source "$PAYRAM_INFO_DIR/config.env" 2>/dev/null || true; check_first_account; printf '%s' "$FIRST_ACCOUNT")" || first_account=unknown
+    if [[ "$first_account" == locked || "$first_account" == open ]]; then
+      link_words="PayRam is installed, but nobody has an account yet. To get your sign-up link, run:"
+      # Another user's home has no config.env, and --show-setup-key works only from that one.
+      [[ -f "$PAYRAM_INFO_DIR/config.env" ]] || link_words="PayRam is installed, but nobody has an account yet. To get your sign-up link, run this as the user who installed PayRam:"
+    elif [[ "$first_account" == unknown && -e "$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" ]]; then
+      link_words="PayRam is still starting. If you have no account yet, get your sign-up link in a few minutes with:"
+    fi
+    if [[ -n "$link_words" ]]; then
+      print_color "green" "🔑 $link_words"
+      print_color "gray" "     $(build_remote_command sudo --show-setup-key)"
+      echo
+    fi
     print_color "red" "🔥 PayRam is currently RUNNING!"
     print_color "yellow" "   • To deploy a new instance, first reset the environment:"
     print_color "gray" "     sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --reset'"

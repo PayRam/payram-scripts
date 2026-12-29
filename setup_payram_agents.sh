@@ -1387,7 +1387,7 @@ signup_root() {
 	fi
 	parse_auth_tokens "$HTTP_BODY"
 	save_tokens
-	rm -f "$SETUP_KEY_FILE" 2>/dev/null || true
+	rm -f "$SETUP_KEY_FILE" "${SETUP_KEY_FILE:+$SETUP_KEY_FILE.next}" 2>/dev/null || true
 	create_installer_agent_key
 }
 
@@ -1426,7 +1426,7 @@ cmd_setup() {
 	fi
 	if echo "$body" | grep -q '"exist":true'; then
 		echo "Root user already exists. Use 'signin' then 'create-payment-link'."
-		rm -f "$SETUP_KEY_FILE" 2>/dev/null || true   # only good for the first account
+		rm -f "$SETUP_KEY_FILE" "${SETUP_KEY_FILE:+$SETUP_KEY_FILE.next}" 2>/dev/null || true   # only good for the first account
 		return 0
 	fi
 	load_or_create_root_credentials
