@@ -3072,6 +3072,30 @@ test_new_setup_key() {
   expect_not_called "^docker (stop|rm|run)"
 }
 
+# With little disk space, "no" to the question stops --new-setup-key before
+# anything changes; --show-setup-key changes nothing and does not ask.
+test_setup_key_commands_on_a_small_disk() {
+  local before
+  new_locked_case setup-key-new-disk-no
+  before="$(cat "$HOME_DIR/.payraminfo/config.env")"
+  FAKE_DF_FREE_KB=1048576 run_setup "$HAS_PUBLIC_IP new_setup_key || exit 1" "n\n"
+  expect_rc 1
+  expect_output "Installation cancelled"
+  expect_not_called "^docker (stop|rm|run|rename)"
+  if [[ "$(cat "$HOME_DIR/.payraminfo/config.env")" == "$before" && "$(cat "$(setup_key_file)")" == "$SAVED_SETUP_KEY" ]]; then pass; else fail "the setup key was replaced after a no"; fi
+
+  new_locked_case setup-key-new-disk-yes
+  FAKE_DF_FREE_KB=1048576 run_setup "$HAS_PUBLIC_IP new_setup_key || exit 1" "y\n"
+  expect_rc 0
+  expect_output "#setup=pr_setup_"
+
+  new_locked_case setup-key-show-disk
+  FAKE_DF_FREE_KB=1048576 run_setup "$HAS_PUBLIC_IP show_setup_key || exit 1" ""
+  expect_rc 0
+  expect_no_output "Do you want to continue anyway"
+  expect_output "#setup=$SAVED_SETUP_KEY"
+}
+
 # Names given on the command line run alone, so parts can run side by side.
 TESTS="${*:-$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')}"
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"

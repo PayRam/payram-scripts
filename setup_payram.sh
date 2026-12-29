@@ -735,7 +735,7 @@ set_configuration_defaults() {
 set_configuration_defaults
 
 # Dynamic directory paths based on original user
-get_payram_directories() {
+set_payram_directories() {
   if [[ "$ORIGINAL_USER" == "root" ]]; then
     PAYRAM_HOME="/root"
   else
@@ -749,8 +749,11 @@ get_payram_directories() {
   log "INFO" "  Home: $PAYRAM_HOME"
   log "INFO" "  Config: $PAYRAM_INFO_DIR"  
   log "INFO" "  Data: $PAYRAM_CORE_DIR"
-  
-  # Check disk space availability
+}
+
+# The same, and fails when the person does not go on with too little disk space.
+get_payram_directories() {
+  set_payram_directories
   check_disk_space_requirements
 }
 
@@ -3783,7 +3786,7 @@ report_setup_key() {
 
 # --show-setup-key: the sign-up link again.
 show_setup_key() {
-  get_payram_directories
+  set_payram_directories
   if ! load_configuration; then
     log "ERROR" "PayRam is not installed for this user on this server. Run this as the user who installed it."
     return 1
@@ -3796,7 +3799,7 @@ show_setup_key() {
 # PayRam reads the hash once, at its start.
 new_setup_key() {
   local setup_key
-  get_payram_directories
+  get_payram_directories || return 1
   if ! load_configuration; then
     log "ERROR" "PayRam is not installed for this user on this server. Run this as the user who installed it."
     return 1
