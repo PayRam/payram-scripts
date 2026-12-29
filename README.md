@@ -47,6 +47,9 @@ sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --update'
 # Complete reset (removes all data)
 sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --reset'
 
+# Show the sign-up link for the first account again
+sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --show-setup-key'
+
 # Testnet deployment
 sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --testnet'
 
@@ -62,6 +65,25 @@ Before it changes anything, `--update` copies PayRam's data to `~/.payram-backup
 copied. If the new version does not start, the version you had is put back with its
 data. Keep the backup private: it holds your keys. Add `--yes` to update without
 questions, and `--tag=<version>` to choose the version.
+
+### Create your account with the sign-up link
+
+A new install (PayRam 3.14 or later) ends with your own sign-up link,
+`http://<your-server>/signup#setup=pr_setup_…`. The part after `#` is the setup key:
+without it nobody can create the first account, so a stranger cannot take over your
+new server. Keep the link private.
+
+- **Lost the link?** Run the installer with `--show-setup-key` on the server.
+- **Lost the key too?** `--new-setup-key` makes a new one while there is no account yet
+  (PayRam restarts; its data stays).
+- **Installed without a terminal** (a script, first boot, a pipe)? The link is not printed,
+  because that output can end up in a log. `--show-setup-key` shows it.
+- **Keep the key off the server:** make it yourself (`pr_setup_` and 43 random characters)
+  and pass only its SHA-256 to the install, as `PAYRAM_SETUP_KEY_HASH`.
+
+The server keeps the key in `~/.payraminfo/setup-key` (mode 600) until the next install or
+update run, or `--show-setup-key`, finds that the account exists, and then deletes it. PayRam
+itself gets only the SHA-256. Installs made before this, and updates, are never asked for a key.
 
 ## 💎 What is PayRam?
 
@@ -114,6 +136,7 @@ bash <(curl -fsSL https://payram.com/setup_payram.sh)
 PayRam starts on HTTP port 80 with its built-in database, or with the external one in
 `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DATABASE`, `POSTGRES_USERNAME` and
 `POSTGRES_PASSWORD` (exported; with `sudo`, add `--preserve-env=` and their names).
+Afterwards, run it with `--show-setup-key` to see your sign-up link.
 
 ### Option 3: One-Line with Arguments
 ```bash
@@ -236,6 +259,7 @@ The script automatically installs:
 ```
 /home/$USER/.payraminfo/          # Configuration directory
 ├── config.env                   # Main configuration file
+├── setup-key                    # Setup key for the first account (deleted once it exists)
 ├── aes/                         # Install key files of installs made before v3.14 (left in place, no new ones)
 └── ssl/                         # SSL certificates
 
@@ -274,6 +298,7 @@ kept on every update (plain `sudo` drops the environment, so pass them with `env
 | `PAYRAM_API_LISTEN` | Bind host of the API. Default `127.0.0.1` (v3.14); `0.0.0.0` restores the earlier all-interfaces behaviour. An install that publishes port 8080 and moves from before v3.14 to v3.14 or newer keeps `0.0.0.0` automatically (a notice says so); an install already on v3.14 is never changed. Set `127.0.0.1` (or drop the 8080 mapping) to close it |
 | `PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS` | Allow webhooks to private addresses |
 | `PAYRAM_GEO_LOOKUP_URL` | IP lookup service URL |
+| `PAYRAM_SETUP_KEY_HASH` | SHA-256 (64 hex characters) of the setup key for the first account. A new install sets it itself |
 | `POSTGRES_SSLMODE` | TLS of the database connection: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. Leave it unset and a new external database gets the strongest mode that connects, without a question: `verify-full` with a CA file (below), else `require` (always encrypted), and `prefer` only when the server offers no TLS, with a warning. Set it (advanced) and it is used as given, never weakened. The bundled database keeps `prefer` (it is reached inside the container only) and refuses a mode that needs TLS. An existing install keeps its saved value; an external database on `disable`, `allow` or `prefer` is warned about on every run |
 
 For `verify-full` (or `verify-ca`) with a database whose certificate comes from a

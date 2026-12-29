@@ -2,7 +2,9 @@
 # Tests setup_payram_agents.sh sign-in (signin_with_password) against a fake
 # PayRam: a member without two-factor sign-in is signed in as before, and a
 # two-factor reply, a reply without tokens or a refused password never saves
-# tokens or prints "Signed in.". No network is touched: curl in this test
+# tokens or prints "Signed in.". Also the first sign-up (cmd_setup): it sends the
+# setup key, never on a command line, deletes it once the account exists and
+# makes its own agent key. No network is touched: curl in this test
 # answers from files. Run it as a regular user, on bash 3.2 and 5:
 #
 #   bash tests/setup_payram_agents_signin_test.sh
@@ -38,6 +40,7 @@ url=""
 for arg in "$@"; do [[ "$arg" == http* ]] && url="$arg"; done
 echo "$url" >> "$CASE_DIR/calls"
 echo "$*" >> "$CASE_DIR/args"
+[[ "$*" == *"-K -"* ]] && cat >> "$CASE_DIR/stdin"
 # A change behind the app code: taken with the grant g-1, refused without.
 if [[ "$url" == */api/v1/wallets/hot ]]; then
   if [[ "$*" == *"Two-Factor-Grant: g-1"* ]]; then printf '{"saved":true}\n200'; else printf '{"error":{"code":"TWO_FACTOR_CODE_REQUIRED"}}\n403'; fi
@@ -48,6 +51,10 @@ case "$url" in
     if [[ "$*" == *"-X POST"* ]]; then reply="$CASE_DIR/reply-site-url-post"; else printf '{"siteUrl":null}\n200'; exit 0; fi ;;
   */api/v1/signin/two-factor) reply="$CASE_DIR/reply-two-factor" ;;
   */api/v1/signin) reply="$CASE_DIR/reply-signin" ;;
+  */api/v1/member/root/exist) reply="$CASE_DIR/reply-root-exist" ;;
+  */api/v1/signup) reply="$CASE_DIR/reply-signup" ;;
+  */api/v1/member/agent-keys) reply="$CASE_DIR/reply-agent-keys" ;;
+  */api/v1/external-platform) reply="$CASE_DIR/reply-project" ;;
   *) reply="" ;;
 esac
 if [[ -z "$reply" || ! -f "$reply" ]]; then printf '{}\n404'; exit 0; fi
@@ -215,6 +222,110 @@ run_ensure_config
 [[ "$RC" -ne 0 ]] && pass || fail "exit 0, want an error"
 out_has "not root" && pass || fail "lost the permission message: $(cat "$CASE_DIR/out")"
 out_has "authenticator" && fail "a plain refusal blamed the authenticator: $(cat "$CASE_DIR/out")" || pass
+
+# --- First sign-up (cmd_setup) ---
+
+SETUP_KEY="pr_setup_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+AGENT_KEY="pr_agent_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+# run_setup_cmd: cmd_setup with PAYRAM_INFO_DIR=$CASE_DIR/info; sets RC.
+run_setup_cmd() {
+  RC=0
+  mkdir -p "$CASE_DIR/info"
+  PATH="$FAKE_BIN:$PATH" CASE_DIR="$CASE_DIR" "$BASH_BIN" -c '
+    set -euo pipefail
+    source "$1"
+    PAYRAM_API_URL="http://payram.test"
+    PAYRAM_INFO_DIR="$2/info"
+    TOKEN_FILE="$PAYRAM_INFO_DIR/headless-tokens.env"
+    AGENT_KEY_FILE="$PAYRAM_INFO_DIR/agent-key.env"
+    SETUP_KEY_FILE="$PAYRAM_INFO_DIR/setup-key"
+    CREDENTIALS_FILE="$PAYRAM_INFO_DIR/root-credentials.env"
+    PAYRAM_EMAIL="owner@example.com"
+    PAYRAM_PASSWORD="Correct-horse-1"
+    troubleshoot() { :; }
+    ensure_setup_mode() { return 0; }
+    cmd_setup
+  ' run_setup_cmd "$LIB" "$CASE_DIR" > "$CASE_DIR/out" 2>&1 < /dev/null || RC=$?
+}
+# signup_args: the curl arguments of the sign-up call.
+signup_args() { grep -F '/api/v1/signup' "$CASE_DIR/args" || true; }
+with_setup_key_file() {
+  mkdir -p "$CASE_DIR/info"
+  printf '%s\n' "$SETUP_KEY" > "$CASE_DIR/info/setup-key"
+  chmod 600 "$CASE_DIR/info/setup-key"
+}
+fresh_server() {
+  reply root-exist 200 '{"exist":false,"setupKeyRequired":true}'
+  reply signup 201 '{"accessToken":"acc-1","refreshToken":"ref-1","email":"owner@example.com"}'
+  reply project 201 '{"id":1,"name":"Default Project"}'
+}
+
+# --- Sends the setup key, makes and saves its agent key, deletes the setup key ---
+new_case signup_with_setup_key
+with_setup_key_file
+fresh_server
+reply agent-keys 201 "{\"agentKey\":{\"id\":7,\"name\":\"Installer agent\",\"keyPrefix\":\"pr_agent_BBBB\",\"access\":\"setup\"},\"key\":\"$AGENT_KEY\",\"note\":\"Copy this key now\"}"
+run_setup_cmd
+[[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
+grep -qF "PayRam-Setup-Key: $SETUP_KEY" "$CASE_DIR/stdin" && pass || fail "sign-up sent without the setup key"
+grep -qF "$SETUP_KEY" "$CASE_DIR/args" && fail "the setup key is on a command line" || pass
+out_has "$SETUP_KEY" && fail "printed the setup key" || pass
+[[ ! -e "$CASE_DIR/info/setup-key" ]] && pass || fail "setup key kept after the account was created"
+grep -qF "PAYRAM_AGENT_KEY=\"$AGENT_KEY\"" "$CASE_DIR/info/agent-key.env" 2>/dev/null && pass || fail "agent key not saved"
+[[ "$(ls -l "$CASE_DIR/info/agent-key.env" 2>/dev/null | cut -c1-10)" == "-rw-------" ]] && pass || fail "agent-key.env is not mode 600"
+grep -F '/api/v1/member/agent-keys' "$CASE_DIR/args" | grep -qF 'Authorization: Bearer acc-1' && pass || fail "agent key not made with the new session"
+grep -F '/api/v1/member/agent-keys' "$CASE_DIR/args" | grep -qF '"access":"setup","expiresInDays":30' && pass || fail "agent key not asked with setup access for 30 days"
+out_has "Agent key saved to: $CASE_DIR/info/agent-key.env" && pass || fail "does not say where the agent key is"
+out_has "30 days" && out_has "password" && pass || fail "does not say what the agent key can do and when it stops"
+out_has "$AGENT_KEY" && fail "printed the agent key" || pass
+grep -qF 'ACCESS_TOKEN="acc-1"' "$CASE_DIR/info/headless-tokens.env" 2>/dev/null && pass || fail "session not saved"
+
+# --- PayRam without agent keys (404): carries on with the session ---
+new_case signup_agent_keys_404
+with_setup_key_file
+fresh_server
+run_setup_cmd
+[[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
+[[ ! -e "$CASE_DIR/info/agent-key.env" ]] && pass || fail "saved an agent key file without a key"
+grep -qF 'ACCESS_TOKEN="acc-1"' "$CASE_DIR/info/headless-tokens.env" 2>/dev/null && pass || fail "session not saved"
+out_has "Project created" && pass || fail "setup stopped: $(cat "$CASE_DIR/out")"
+
+# --- An install made before the setup key: no header, as before ---
+new_case signup_without_setup_key
+fresh_server
+run_setup_cmd
+[[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
+[[ -n "$(signup_args)" ]] && pass || fail "no sign-up call"
+grep -qF "PayRam-Setup-Key" "$CASE_DIR/stdin" && fail "sent a setup key it does not have" || pass
+
+# --- Refused for want of the setup key: says how to get it, keeps the key, saves nothing ---
+new_case signup_setup_key_refused
+with_setup_key_file
+reply root-exist 200 '{"exist":false,"setupKeyRequired":true}'
+reply signup 401 '{"error":{"code":"SETUP_KEY_REQUIRED","message":"This PayRam was installed with a setup key"}}'
+run_setup_cmd
+[[ "$RC" -ne 0 ]] && pass || fail "exit 0, want an error"
+out_has "--show-setup-key" && pass || fail "does not say how to get the link: $(cat "$CASE_DIR/out")"
+[[ -e "$CASE_DIR/info/setup-key" ]] && pass || fail "deleted the setup key although sign-up failed"
+[[ ! -e "$CASE_DIR/info/headless-tokens.env" ]] && pass || fail "saved tokens after a refused sign-up"
+grep -qF '/api/v1/member/agent-keys' "$CASE_DIR/args" && fail "asked for an agent key without an account" || pass
+
+# --- The account already exists: the leftover setup key is deleted ---
+new_case setup_after_sign_up
+with_setup_key_file
+reply root-exist 200 '{"exist":true,"setupKeyRequired":false}'
+run_setup_cmd
+[[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0"
+[[ ! -e "$CASE_DIR/info/setup-key" ]] && pass || fail "setup key kept after the account exists"
+[[ -z "$(signup_args)" ]] && pass || fail "signed up again"
+
+# --- PAYRAM_SETUP_KEY may be the whole sign-up link ---
+new_case signup_with_link
+fresh_server
+PAYRAM_SETUP_KEY="https://pay.example.com/signup#setup=$SETUP_KEY" run_setup_cmd
+[[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
+grep -qxF "header = \"PayRam-Setup-Key: $SETUP_KEY\"" "$CASE_DIR/stdin" && pass || fail "the key was not taken from the link"
 
 echo "signin tests: $PASSED passed, $FAILED failed"
 [[ "$FAILED" -eq 0 ]]

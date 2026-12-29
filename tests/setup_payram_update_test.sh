@@ -9,6 +9,7 @@
 #   bash tests/setup_payram_update_test.sh
 #   BASH_BIN=/bin/bash bash tests/setup_payram_update_test.sh
 #   SETUP_SCRIPT=/path/to/older/setup_payram.sh bash tests/setup_payram_update_test.sh
+#   bash tests/setup_payram_update_test.sh test_new_setup_key   # only these
 #   KEEP_TEST_DIR=1 bash tests/setup_payram_update_test.sh   # keep each case's output and docker calls
 set -u
 
@@ -2752,7 +2753,278 @@ test_ssl_wizard_checks_the_database_first() {
   expect_no_output "RECREATED"
 }
 
-TESTS=$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')
+# --- the setup key: only the installer can create the first account -------------
+SETUP_KEY_PATTERN='pr_setup_[A-Za-z0-9_-]{43}'
+SAVED_SETUP_KEY="pr_setup_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+ON_A_TERMINAL='output_is_a_terminal() { true; };'
+HAS_PUBLIC_IP='get_public_ip() { echo 203.0.113.7; };'
+setup_key_file() { printf '%s' "$HOME_DIR/.payraminfo/setup-key"; }
+sha256_of() { printf '%s' "$1" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -d' ' -f1; }
+expect_no_setup_key_file() { if [[ -e "$(setup_key_file)" ]]; then fail "a setup key is saved"; else pass; fi; }
+
+# run_install "STUBS" ARGS: main itself, on an empty server, without a person.
+run_install() {
+  rm -rf "$HOME_DIR/.payraminfo" "$HOME_DIR/.payram-core"
+  run_setup "check_privileges() { :; }; detect_system_info() { OS_FAMILY=debian; OS_DISTRO=ubuntu; }; install_all_dependencies() { :; }; is_port_free() { :; }; init_logging() { :; }; $1 main $2" ""
+}
+# new_locked_case NAME: PayRam 3.14.0 with a setup key and no account yet.
+new_locked_case() {
+  new_case "$1"
+  write_config 3.14.0 "80:80"
+  set_config PAYRAM_SETUP_KEY_HASH "$(sha256_of "$SAVED_SETUP_KEY")"
+  add_container "$SECURITY_IMAGE" "80:80"; add_image "$SECURITY_IMAGE"
+  add_container_env "PAYRAM_SETUP_KEY_HASH=$(sha256_of "$SAVED_SETUP_KEY")"
+  printf '%s\n' "$SAVED_SETUP_KEY" > "$(setup_key_file)"
+}
+# The key KEY is only where it may be: not in a log, a command line, the
+# container or config.env.
+expect_setup_key_kept_secret() {
+  local place
+  for place in "$CASE_DIR/setup.log" "$STATE/calls" "$STATE/container/env" "$STATE/lastrun" "$HOME_DIR/.payraminfo/config.env"; do
+    if grep -q -F -- "$1" "$place" 2>/dev/null; then fail "the setup key is in $place"; else pass; fi
+  done
+}
+
+# s5-23. A new server is locked before PayRam first starts, and the run ends
+# with the link that opens it.
+test_new_install_locks_the_first_sign_up() {
+  local key
+  new_case setup-key-new-install
+  run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 0
+  key="$(cat "$(setup_key_file)" 2>/dev/null)"
+  if [[ "$key" =~ ^$SETUP_KEY_PATTERN$ ]]; then pass; else fail "no setup key was made ('$key')"; key=none; fi
+  if [[ "$(file_mode "$(setup_key_file)")" == 600 ]]; then pass; else fail "setup-key is not mode 600"; fi
+  expect_container_env PAYRAM_SETUP_KEY_HASH "$(sha256_of "$key")"
+  expect_config PAYRAM_SETUP_KEY_HASH "$(sha256_of "$key")"
+  expect_output "http://203.0.113.7/signup#setup=$key"
+  if tail -6 "$CASE_DIR/out" | grep -q -F -- "$key"; then pass; else fail "the link is not at the end"; fi
+  expect_output "--show-setup-key"
+  expect_setup_key_kept_secret "$key"
+}
+
+# Output that goes to a file or a program (first boot, cloud-init, a pipe) can be
+# a log: it says how to get the link, never the key.
+test_new_install_keeps_the_key_out_of_captured_output() {
+  local key
+  new_case setup-key-captured
+  run_install "" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 0
+  key="$(cat "$(setup_key_file)" 2>/dev/null)"; key="${key:-none}"
+  expect_no_output "$key"
+  expect_no_output "#setup="
+  expect_output "Your sign-up link is ready"
+  expect_output "--show-setup-key"
+  expect_setup_key_kept_secret "$key"
+  run_setup "show_setup_key" ""
+  expect_rc 0
+  expect_output "http://YOUR-SERVER-IP/signup#setup=$key"
+  expect_output "In place of YOUR-SERVER-IP"
+}
+
+# An image older than 3.14.0 does not know the key: nothing is different.
+test_older_image_gets_no_setup_key() {
+  new_case setup-key-old-image
+  run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_container payramapp/payram:3.13.0 running
+  expect_no_container_env PAYRAM_SETUP_KEY_HASH
+  expect_no_setup_key_file
+  expect_no_output "sign-up"
+  expect_no_output "#setup="
+}
+
+# A version that cannot be told is asked: when it has no lock, no link with a
+# key is printed and the person hears that sign-up is open.
+test_image_of_unknown_version_is_asked() {
+  new_case setup-key-unknown-old
+  FAKE_NO_SETUP_KEY=1 run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=sha-a676359"
+  expect_rc 0
+  expect_no_output "#setup="
+  expect_output "anyone who opens the sign-up page can. Create yours now: http://203.0.113.7/signup"
+
+  new_case setup-key-unknown-new
+  run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=sha-a676359"
+  expect_rc 0
+  expect_output "/signup#setup=pr_setup_"
+}
+
+# A new install on a database that already has its first account: no link.
+test_new_install_on_an_owned_database_prints_no_link() {
+  new_case setup-key-owned-database
+  touch "$STATE/owner"
+  run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 0
+  expect_no_setup_key_file
+  expect_no_output "#setup="
+  expect_output "already has its first account"
+}
+
+# Someone who keeps the key elsewhere passes only its hash.
+test_new_install_takes_a_hash_made_elsewhere() {
+  local own; own="$(sha256_of my-own-key)"
+  new_case setup-key-own-hash
+  PAYRAM_SETUP_KEY_HASH="$own" run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 0
+  expect_container_env PAYRAM_SETUP_KEY_HASH "$own"
+  expect_no_setup_key_file
+  expect_output "If you made the key yourself, open http://203.0.113.7/signup#setup="
+
+  new_case setup-key-bad-hash
+  PAYRAM_SETUP_KEY_HASH="$SAVED_SETUP_KEY" run_install "" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 1
+  expect_output "It is never the key itself"
+  expect_no_output "$SAVED_SETUP_KEY"
+  expect_not_called "^docker run"
+}
+
+# No secure random bytes: the install stops before PayRam starts.
+test_no_setup_key_without_openssl() {
+  new_case setup-key-no-random
+  run_install "generate_aes_key() { AES_KEY=$KEY; persist_install_key; }; openssl() { echo short; };" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 1
+  expect_output "Could not make a setup key"
+  expect_not_called "^docker run"
+}
+
+# A first start that failed is finished by --update, still locked.
+test_update_finishes_a_failed_first_start_locked() {
+  local key
+  new_case setup-key-failed-start
+  FAKE_RUN_FAIL=1 run_install "" "--mainnet --unattended --tag=3.14.0"
+  expect_rc 1
+  key="$(cat "$(setup_key_file)" 2>/dev/null)"
+  run_setup "check_privileges() { :; }; init_logging() { :; }; $ON_A_TERMINAL $HAS_PUBLIC_IP main --update --unattended --tag=3.14.0" ""
+  expect_rc 0
+  expect_container "$SECURITY_IMAGE" running
+  expect_container_env PAYRAM_SETUP_KEY_HASH "$(sha256_of "$key")"
+  expect_output "/signup#setup=${key:-none}"
+}
+
+# An update keeps the lock, and says nothing on an install that has none.
+test_update_keeps_the_lock_and_adds_none() {
+  local update="check_privileges() { :; }; init_logging() { :; }; $ON_A_TERMINAL $HAS_PUBLIC_IP main --update --yes --tag=3.14.1"
+  new_locked_case setup-key-update-locked
+  run_setup "$update" ""
+  expect_rc 0
+  expect_container payramapp/payram:3.14.1 running
+  expect_container_env PAYRAM_SETUP_KEY_HASH "$(sha256_of "$SAVED_SETUP_KEY")"
+  expect_output "/signup#setup=$SAVED_SETUP_KEY"
+
+  new_locked_case setup-key-update-owned
+  touch "$STATE/owner"
+  run_setup "$update" ""
+  expect_rc 0
+  expect_no_setup_key_file
+  expect_no_output "#setup="
+
+  new_case setup-key-update-unlocked
+  write_config 3.14.0 "80:80"
+  add_container "$SECURITY_IMAGE" "80:80"; add_image "$SECURITY_IMAGE"
+  run_setup "$update" ""
+  expect_rc 0
+  expect_no_container_env PAYRAM_SETUP_KEY_HASH
+  expect_no_setup_key_file
+  expect_no_output "first account"
+  expect_not_called "root/exist"
+}
+
+# The certificate wizard recreates the container: the lock stays.
+test_recreated_container_keeps_the_lock() {
+  new_locked_case setup-key-recreate
+  run_setup "get_payram_directories; load_configuration; reconfigure_container" ""
+  expect_rc 0
+  expect_container_env PAYRAM_SETUP_KEY_HASH "$(sha256_of "$SAVED_SETUP_KEY")"
+}
+
+# --show-setup-key, in every state.
+test_show_setup_key() {
+  new_locked_case setup-key-show
+  run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+  expect_rc 0
+  expect_output "http://203.0.113.7/signup#setup=$SAVED_SETUP_KEY"
+  expect_not_called "^docker (stop|rm|run)"
+
+  touch "$STATE/owner"
+  run_setup "show_setup_key" ""
+  expect_rc 0
+  expect_no_output "#setup="
+  expect_no_setup_key_file
+
+  new_locked_case setup-key-show-stale
+  echo "pr_setup_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" > "$(setup_key_file)"
+  run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+  expect_no_output "pr_setup_B"
+  expect_output "--new-setup-key"
+
+  new_locked_case setup-key-show-starting
+  FAKE_UNHEALTHY="$SECURITY_IMAGE" run_setup "$HAS_PUBLIC_IP show_setup_key" ""
+  expect_rc 0
+  expect_output "#setup=$SAVED_SETUP_KEY"
+  expect_output "still starting"
+
+  new_case setup-key-show-nothing-installed
+  run_setup "show_setup_key" ""
+  expect_rc 1
+  expect_output "PayRam is not installed"
+}
+
+# The address in the link is one a browser reaches, or says what to fill in.
+test_signup_address() {
+  local ports cert mode os ip want
+  new_case setup-key-address
+  while IFS='|' read -r ports cert mode os ip want; do
+    run_setup "RETAINED_PORTS='$ports'; SSL_CERT_PATH='$cert'; SSL_MODE='$mode'; OS_FAMILY=$os; get_public_ip() { echo '$ip'; [[ -n '$ip' ]]; }; find_signup_address; echo \"<\$SIGNUP_ADDRESS|\$SIGNUP_ADDRESS_NOTE>\"" ""
+    expect_output "<$want"
+  done <<'ROWS'
+80:80|||debian|203.0.113.7|http://203.0.113.7|>
+8090:80|||debian|203.0.113.7|http://203.0.113.7:8090|>
+80:80 443:443|/etc/letsencrypt/live/pay.example.com|letsencrypt|debian|203.0.113.7|https://pay.example.com|>
+80:80||external|debian|203.0.113.7|http://203.0.113.7|Once your own HTTPS works
+127.0.0.1:8090:80||external|debian|203.0.113.7|https://YOUR-PAYRAM-ADDRESS|In place of
+80:80|||debian||http://YOUR-SERVER-IP|In place of YOUR-SERVER-IP
+8090:80|||macos|203.0.113.7|http://localhost:8090|>
+ROWS
+}
+
+# --new-setup-key: a new key while there is no account, and otherwise no change.
+test_new_setup_key() {
+  local key
+  new_locked_case setup-key-new
+  run_setup "$HAS_PUBLIC_IP new_setup_key" ""
+  expect_rc 0
+  key="$(cat "$(setup_key_file)")"
+  if [[ "$key" =~ ^$SETUP_KEY_PATTERN$ && "$key" != "$SAVED_SETUP_KEY" ]]; then pass; else fail "the setup key was not replaced"; fi
+  expect_container "$SECURITY_IMAGE" running
+  expect_ports "80:80"
+  expect_container_env PAYRAM_SETUP_KEY_HASH "$(sha256_of "$key")"
+  expect_output "http://203.0.113.7/signup#setup=$key"
+  expect_setup_key_kept_secret "$key"
+  expect_not_called "^docker (pull|rmi|rm -v)"
+
+  new_locked_case setup-key-new-owned
+  touch "$STATE/owner"
+  run_setup "new_setup_key" ""
+  expect_rc 0
+  expect_not_called "^docker (stop|rm|run)"
+
+  new_locked_case setup-key-new-no-answer
+  FAKE_UNHEALTHY="$SECURITY_IMAGE" run_setup "new_setup_key" ""
+  expect_rc 1
+  expect_output "Nothing was changed"
+  expect_not_called "^docker (stop|rm|run)"
+
+  new_case setup-key-new-old-version
+  write_config 3.13.0 "80:80"
+  add_container payramapp/payram:3.13.0 "80:80"; add_image payramapp/payram:3.13.0
+  run_setup "$HAS_PUBLIC_IP new_setup_key" ""
+  expect_rc 1
+  expect_output "has no setup key"
+  expect_not_called "^docker (stop|rm|run)"
+}
+
+# Names given on the command line run alone, so parts can run side by side.
+TESTS="${*:-$(grep -E '^test_[a-z0-9_]+\(\)' "$0" | sed 's/().*//')}"
 echo "Running setup_payram.sh update tests with $("$BASH_BIN" -c 'echo "bash $BASH_VERSION"')"
 for t in $TESTS; do "$t"; done
 echo "$PASSED passed, $FAILED failed"
