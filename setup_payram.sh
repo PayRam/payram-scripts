@@ -6357,6 +6357,16 @@ check_existing_installation() {
   echo
   
   if [[ "$container_running" == true ]]; then
+    # Before --reset and --update: an install that was cut off never showed its link.
+    # An existing first account, or no answer, says nothing. In a subshell, because
+    # config.env (for SSL_CERT_PATH) must not change this run's settings.
+    local first_account
+    first_account="$(source "$PAYRAM_INFO_DIR/config.env" 2>/dev/null || true; check_first_account; printf '%s' "$FIRST_ACCOUNT")" || first_account=unknown
+    if [[ "$first_account" == locked || "$first_account" == open ]]; then
+      print_color "green" "🔑 PayRam is installed, but nobody has an account yet. To get your sign-up link, run:"
+      print_color "gray" "     $(build_remote_command sudo --show-setup-key)"
+      echo
+    fi
     print_color "red" "🔥 PayRam is currently RUNNING!"
     print_color "yellow" "   • To deploy a new instance, first reset the environment:"
     print_color "gray" "     sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --reset'"

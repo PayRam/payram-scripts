@@ -3177,6 +3177,41 @@ test_new_setup_key_when_docker_cannot_stop_payram() {
   if [[ -e "$(setup_key_file).next" ]]; then fail "the new key was not deleted"; else pass; fi
 }
 
+# The installer on a server where PayRam runs: without an account it names the
+# sign-up link first; with one, or without an answer, it says what it always did.
+test_install_again_names_the_sign_up_link() {
+  local again='check_existing_installation' said="nobody has an account yet" line_link line_reset
+  new_locked_case install-again-no-account
+  run_setup "$again" ""
+  expect_rc 0
+  expect_output "$said"
+  line_link="$(grep -n -F -- "--show-setup-key" "$CASE_DIR/out" | head -1 | cut -d: -f1)"
+  line_reset="$(grep -n -E -- "--(reset|update)" "$CASE_DIR/out" | head -1 | cut -d: -f1)"
+  if [[ -n "$line_link" && -n "$line_reset" && "$line_link" -lt "$line_reset" ]]; then pass; else fail "--show-setup-key does not come before --reset and --update"; fi
+  expect_no_output "$SAVED_SETUP_KEY"
+
+  touch "$STATE/owner"
+  run_setup "$again" ""
+  expect_rc 0
+  expect_no_output "$said"
+  expect_no_output "--show-setup-key"
+  expect_output "currently RUNNING"
+
+  new_locked_case install-again-no-answer
+  FAKE_UNHEALTHY="$SECURITY_IMAGE" run_setup "$again" ""
+  expect_rc 0
+  expect_no_output "$said"
+  expect_no_output "--show-setup-key"
+  expect_output "currently RUNNING"
+
+  # PayRam runs, but not for this user: no config.env here.
+  new_locked_case install-again-no-config
+  rm "$HOME_DIR/.payraminfo/config.env"
+  run_setup "$again" ""
+  expect_rc 0
+  expect_output "currently RUNNING"
+}
+
 # With little disk space, "no" to the question stops --new-setup-key before
 # anything changes; --show-setup-key changes nothing and does not ask.
 test_setup_key_commands_on_a_small_disk() {
