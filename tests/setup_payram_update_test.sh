@@ -2887,6 +2887,34 @@ test_no_setup_key_without_openssl() {
   expect_not_called "^docker run"
 }
 
+# openssl makes the key but not its hash: PayRam without a hash is open to
+# anyone, so nothing is started and nothing of a new install is left.
+test_no_start_without_the_setup_keys_hash() {
+  local real_openssl bad
+  real_openssl="$(command -v openssl)"
+  for bad in 'return 1' 'echo "(stdin)= "' 'echo "SHA2-256(stdin)= abc123"'; do
+    new_case "setup-key-no-hash-$(printf '%s' "$bad" | cksum | cut -d' ' -f1)"
+    run_install "openssl() { if [[ \"\$1\" == dgst ]]; then $bad; else '$real_openssl' \"\$@\"; fi; }; $ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.14.0"
+    expect_rc 1
+    expect_output "Could not make the setup key's SHA-256"
+    expect_output "openssl dgst -sha256"
+    expect_not_called "^docker run -d"
+    expect_no_setup_key_file
+    if [[ -e "$HOME_DIR/.payraminfo/config.env" || -e "$HOME_DIR/.payram-core/db" ]]; then fail "a half-made install is left"; else pass; fi
+    # The next run is a new install again, not an existing one.
+    run_setup "check_privileges() { :; }; check_existing_installation" ""
+    expect_output "No existing PayRam installation detected"
+  done
+
+  new_locked_case setup-key-new-no-hash
+  run_setup "openssl() { if [[ \"\$1\" == dgst ]]; then return 1; else '$real_openssl' \"\$@\"; fi; }; $HAS_PUBLIC_IP new_setup_key || exit 1" ""
+  expect_rc 1
+  expect_output "Could not make the setup key's SHA-256"
+  expect_not_called "^docker (stop|rm|run|rename)"
+  expect_config PAYRAM_SETUP_KEY_HASH "$(sha256_of "$SAVED_SETUP_KEY")"
+  if [[ "$(cat "$(setup_key_file)")" == "$SAVED_SETUP_KEY" ]]; then pass; else fail "the saved setup key was replaced"; fi
+}
+
 # A first start that failed is finished by --update, still locked.
 test_update_finishes_a_failed_first_start_locked() {
   local key

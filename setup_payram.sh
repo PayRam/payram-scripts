@@ -2672,6 +2672,8 @@ generate_aes_key() {
 # config.env (saved by every run, so updates and the SSL wizard keep it), the
 # existing container (e.g. after a dashboard update). Values go to docker by
 # name, never on the command line: a lookup URL can carry a token.
+# PAYRAM_SETUP_KEY_HASH must stay in this list: without it, an update or SSL
+# change recreates PayRam unlocked, and anyone can create the first account.
 PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN POSTGRES_SSLMODE PGSSLROOTCERT PAYRAM_SETUP_KEY_HASH)
 # The server's own PGSSLROOTCERT is a path on the server, not in the container.
 unset PGSSLROOTCERT
@@ -3411,6 +3413,17 @@ deploy_payram_container() {
     return 1
   fi
 
+  # Before the first start, so there is no moment when a stranger can sign up,
+  # and before the folders below, so a failure leaves nothing half made.
+  # A key someone made themselves (PAYRAM_SETUP_KEY_HASH) is used as it is.
+  local setup_key=""
+  if [[ -z "${PAYRAM_SETUP_KEY_HASH:-}" ]] && image_may_check_setup_key; then
+    if ! { setup_key="$(new_random_setup_key)" && PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")"; }; then
+      rmdir "$PAYRAM_CORE_DIR/log" 2>/dev/null || true
+      return 1
+    fi
+  fi
+
   # Create data directories (macOS: only log dir needed; postgres uses a named volume)
   if [[ "$OS_FAMILY" == "macos" ]]; then
     mkdir -p "$PAYRAM_CORE_DIR"/log/supervisord
@@ -3422,14 +3435,6 @@ deploy_payram_container() {
     # the key group) so only PayRam and root can read the install key.
     find "$PAYRAM_CORE_DIR" -path "$PAYRAM_CORE_DIR/keys" -prune -o \
       -exec chown -h "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" {} +
-  fi
-
-  # Before the first start, so there is no moment when a stranger can sign up.
-  # A key someone made themselves (PAYRAM_SETUP_KEY_HASH) is used as it is.
-  local setup_key=""
-  if [[ -z "${PAYRAM_SETUP_KEY_HASH:-}" ]] && image_may_check_setup_key; then
-    setup_key="$(new_random_setup_key)" || return 1
-    PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")"
   fi
 
   # Before the start: if that fails, --update goes on from here.
@@ -3582,8 +3587,17 @@ new_random_setup_key() {
   printf 'pr_setup_%s' "$random"
 }
 
-# Echo the SHA-256 of KEY in hex, without a line end, as PayRam computes it.
-setup_key_hash() { printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'; }
+# Echo the SHA-256 of KEY in hex, as PayRam computes it, or fail and say why.
+# Callers must refuse an empty result: PayRam without a hash is open to anyone.
+setup_key_hash() {
+  local hash
+  hash="$(printf '%s' "$1" | openssl dgst -sha256 2>/dev/null | awk '{print $NF}')" || hash=""
+  if [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+    log "ERROR" "Could not make the setup key's SHA-256. Check that openssl works (echo test | openssl dgst -sha256) and run this again." >&2
+    return 1
+  fi
+  printf '%s' "$hash"
+}
 
 # Save KEY for --show-setup-key, in one step and readable by the installing user only.
 save_setup_key() {
@@ -3605,9 +3619,9 @@ save_setup_key() {
 # Echo the saved setup key. Fails when there is none, or when it is not the one
 # PayRam was given.
 read_setup_key() {
-  local key
+  local key hash
   key="$(read_key_file "$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME")"
-  [[ -n "$key" && "$(setup_key_hash "$key")" == "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 1
+  [[ -n "$key" ]] && hash="$(setup_key_hash "$key")" && [[ "$hash" == "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 1
   printf '%s' "$key"
 }
 
@@ -3794,7 +3808,7 @@ new_setup_key() {
   check_database_with_new_image || return 1
 
   setup_key="$(new_random_setup_key)" || return 1
-  PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")"
+  PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")" || return 1
   save_configuration || return 1
   save_setup_key "$setup_key" || return 1
   reconfigure_container || return 1
