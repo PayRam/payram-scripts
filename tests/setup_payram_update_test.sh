@@ -2822,7 +2822,8 @@ test_new_install_keeps_the_key_out_of_captured_output() {
   expect_output "In place of YOUR-SERVER-IP"
 }
 
-# An image older than 3.14.0 does not know the key: nothing is different.
+# An image older than 3.14.0 does not know the key, so anyone who opens the
+# sign-up page can create the first account: the run ends by saying so.
 test_older_image_gets_no_setup_key() {
   new_case setup-key-old-image
   run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
@@ -2830,8 +2831,28 @@ test_older_image_gets_no_setup_key() {
   expect_container payramapp/payram:3.13.0 running
   expect_no_container_env PAYRAM_SETUP_KEY_HASH
   expect_no_setup_key_file
-  expect_no_output "sign-up"
   expect_no_output "#setup="
+  if tail -3 "$CASE_DIR/out" | grep -q -F -- "anyone who opens the sign-up page can. Create yours now: http://203.0.113.7/signup"; then pass; else fail "the run does not end by saying that sign-up is open"; fi
+
+  # Also when nobody watches, and when PayRam does not answer in time.
+  new_case setup-key-old-image-captured
+  run_install "" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_output "anyone who opens the sign-up page can"
+  new_case setup-key-old-image-starting
+  FAKE_UNHEALTHY=payramapp/payram:3.13.0 run_install "$HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_output "PayRam does not answer yet"
+  expect_output "anyone who opens the sign-up page can"
+  expect_output "http://203.0.113.7/signup"
+  expect_no_output "--show-setup-key"
+
+  # The database already has its first account: nothing to claim, nothing to say.
+  new_case setup-key-old-image-owned
+  touch "$STATE/owner"
+  run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_no_output "sign-up"
 }
 
 # A version that cannot be told is asked: when it has no lock, no link with a
@@ -2885,6 +2906,34 @@ test_no_setup_key_without_openssl() {
   expect_rc 1
   expect_output "Could not make a setup key"
   expect_not_called "^docker run"
+}
+
+# openssl makes the key but not its hash: PayRam without a hash is open to
+# anyone, so nothing is started and nothing of a new install is left.
+test_no_start_without_the_setup_keys_hash() {
+  local real_openssl bad
+  real_openssl="$(command -v openssl)"
+  for bad in 'return 1' 'echo "(stdin)= "' 'echo "SHA2-256(stdin)= abc123"'; do
+    new_case "setup-key-no-hash-$(printf '%s' "$bad" | cksum | cut -d' ' -f1)"
+    run_install "openssl() { if [[ \"\$1\" == dgst ]]; then $bad; else '$real_openssl' \"\$@\"; fi; }; $ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.14.0"
+    expect_rc 1
+    expect_output "Could not make the setup key's SHA-256"
+    expect_output "openssl dgst -sha256"
+    expect_not_called "^docker run -d"
+    expect_no_setup_key_file
+    if [[ -e "$HOME_DIR/.payraminfo/config.env" || -e "$HOME_DIR/.payram-core/db" ]]; then fail "a half-made install is left"; else pass; fi
+    # The next run is a new install again, not an existing one.
+    run_setup "check_privileges() { :; }; check_existing_installation" ""
+    expect_output "No existing PayRam installation detected"
+  done
+
+  new_locked_case setup-key-new-no-hash
+  run_setup "openssl() { if [[ \"\$1\" == dgst ]]; then return 1; else '$real_openssl' \"\$@\"; fi; }; $HAS_PUBLIC_IP new_setup_key || exit 1" ""
+  expect_rc 1
+  expect_output "Could not make the setup key's SHA-256"
+  expect_not_called "^docker (stop|rm|run|rename)"
+  expect_config PAYRAM_SETUP_KEY_HASH "$(sha256_of "$SAVED_SETUP_KEY")"
+  if [[ "$(cat "$(setup_key_file)")" == "$SAVED_SETUP_KEY" ]]; then pass; else fail "the saved setup key was replaced"; fi
 }
 
 # A first start that failed is finished by --update, still locked.
@@ -3021,6 +3070,30 @@ test_new_setup_key() {
   expect_rc 1
   expect_output "has no setup key"
   expect_not_called "^docker (stop|rm|run)"
+}
+
+# With little disk space, "no" to the question stops --new-setup-key before
+# anything changes; --show-setup-key changes nothing and does not ask.
+test_setup_key_commands_on_a_small_disk() {
+  local before
+  new_locked_case setup-key-new-disk-no
+  before="$(cat "$HOME_DIR/.payraminfo/config.env")"
+  FAKE_DF_FREE_KB=1048576 run_setup "$HAS_PUBLIC_IP new_setup_key || exit 1" "n\n"
+  expect_rc 1
+  expect_output "Installation cancelled"
+  expect_not_called "^docker (stop|rm|run|rename)"
+  if [[ "$(cat "$HOME_DIR/.payraminfo/config.env")" == "$before" && "$(cat "$(setup_key_file)")" == "$SAVED_SETUP_KEY" ]]; then pass; else fail "the setup key was replaced after a no"; fi
+
+  new_locked_case setup-key-new-disk-yes
+  FAKE_DF_FREE_KB=1048576 run_setup "$HAS_PUBLIC_IP new_setup_key || exit 1" "y\n"
+  expect_rc 0
+  expect_output "#setup=pr_setup_"
+
+  new_locked_case setup-key-show-disk
+  FAKE_DF_FREE_KB=1048576 run_setup "$HAS_PUBLIC_IP show_setup_key || exit 1" ""
+  expect_rc 0
+  expect_no_output "Do you want to continue anyway"
+  expect_output "#setup=$SAVED_SETUP_KEY"
 }
 
 # Names given on the command line run alone, so parts can run side by side.

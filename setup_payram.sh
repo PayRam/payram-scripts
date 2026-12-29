@@ -735,7 +735,7 @@ set_configuration_defaults() {
 set_configuration_defaults
 
 # Dynamic directory paths based on original user
-get_payram_directories() {
+set_payram_directories() {
   if [[ "$ORIGINAL_USER" == "root" ]]; then
     PAYRAM_HOME="/root"
   else
@@ -749,8 +749,11 @@ get_payram_directories() {
   log "INFO" "  Home: $PAYRAM_HOME"
   log "INFO" "  Config: $PAYRAM_INFO_DIR"  
   log "INFO" "  Data: $PAYRAM_CORE_DIR"
-  
-  # Check disk space availability
+}
+
+# The same, and fails when the person does not go on with too little disk space.
+get_payram_directories() {
+  set_payram_directories
   check_disk_space_requirements
 }
 
@@ -2672,6 +2675,8 @@ generate_aes_key() {
 # config.env (saved by every run, so updates and the SSL wizard keep it), the
 # existing container (e.g. after a dashboard update). Values go to docker by
 # name, never on the command line: a lookup URL can carry a token.
+# PAYRAM_SETUP_KEY_HASH must stay in this list: without it, an update or SSL
+# change recreates PayRam unlocked, and anyone can create the first account.
 PASSTHROUGH_ENV_VARS=(PAYRAM_ALLOW_PRIVATE_WEBHOOK_TARGETS PAYRAM_GEO_LOOKUP_URL PAYRAM_API_LISTEN POSTGRES_SSLMODE PGSSLROOTCERT PAYRAM_SETUP_KEY_HASH)
 # The server's own PGSSLROOTCERT is a path on the server, not in the container.
 unset PGSSLROOTCERT
@@ -3411,6 +3416,17 @@ deploy_payram_container() {
     return 1
   fi
 
+  # Before the first start, so there is no moment when a stranger can sign up,
+  # and before the folders below, so a failure leaves nothing half made.
+  # A key someone made themselves (PAYRAM_SETUP_KEY_HASH) is used as it is.
+  local setup_key=""
+  if [[ -z "${PAYRAM_SETUP_KEY_HASH:-}" ]] && image_may_check_setup_key; then
+    if ! { setup_key="$(new_random_setup_key)" && PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")"; }; then
+      rmdir "$PAYRAM_CORE_DIR/log" 2>/dev/null || true
+      return 1
+    fi
+  fi
+
   # Create data directories (macOS: only log dir needed; postgres uses a named volume)
   if [[ "$OS_FAMILY" == "macos" ]]; then
     mkdir -p "$PAYRAM_CORE_DIR"/log/supervisord
@@ -3422,14 +3438,6 @@ deploy_payram_container() {
     # the key group) so only PayRam and root can read the install key.
     find "$PAYRAM_CORE_DIR" -path "$PAYRAM_CORE_DIR/keys" -prune -o \
       -exec chown -h "$ORIGINAL_USER:$(id -gn "$ORIGINAL_USER")" {} +
-  fi
-
-  # Before the first start, so there is no moment when a stranger can sign up.
-  # A key someone made themselves (PAYRAM_SETUP_KEY_HASH) is used as it is.
-  local setup_key=""
-  if [[ -z "${PAYRAM_SETUP_KEY_HASH:-}" ]] && image_may_check_setup_key; then
-    setup_key="$(new_random_setup_key)" || return 1
-    PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")"
   fi
 
   # Before the start: if that fails, --update goes on from here.
@@ -3582,8 +3590,17 @@ new_random_setup_key() {
   printf 'pr_setup_%s' "$random"
 }
 
-# Echo the SHA-256 of KEY in hex, without a line end, as PayRam computes it.
-setup_key_hash() { printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'; }
+# Echo the SHA-256 of KEY in hex, as PayRam computes it, or fail and say why.
+# Callers must refuse an empty result: PayRam without a hash is open to anyone.
+setup_key_hash() {
+  local hash
+  hash="$(printf '%s' "$1" | openssl dgst -sha256 2>/dev/null | awk '{print $NF}')" || hash=""
+  if [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+    log "ERROR" "Could not make the setup key's SHA-256. Check that openssl works (echo test | openssl dgst -sha256) and run this again." >&2
+    return 1
+  fi
+  printf '%s' "$hash"
+}
 
 # Save KEY for --show-setup-key, in one step and readable by the installing user only.
 save_setup_key() {
@@ -3605,9 +3622,9 @@ save_setup_key() {
 # Echo the saved setup key. Fails when there is none, or when it is not the one
 # PayRam was given.
 read_setup_key() {
-  local key
+  local key hash
   key="$(read_key_file "$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME")"
-  [[ -n "$key" && "$(setup_key_hash "$key")" == "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 1
+  [[ -n "$key" ]] && hash="$(setup_key_hash "$key")" && [[ "$hash" == "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 1
   printf '%s' "$key"
 }
 
@@ -3691,14 +3708,19 @@ print_signup_link() {
   echo
 }
 
-# The end of an install or update, and --show-setup-key ("asked"): the sign-up
-# link while the first account does not exist, and no saved key once it does.
-# An install without a setup key hears nothing, unless asked. The key itself is
-# shown only in a terminal or when asked. Never fails an install or update.
+# The end of an update, of a new install ("new-install"), and --show-setup-key
+# ("asked"): the sign-up link while the first account does not exist, and no
+# saved key once it does. After an update, an install without a setup key hears
+# nothing; a new install that anyone could claim always says so. The key itself
+# is shown only in a terminal or when asked. Never fails an install or update.
 report_setup_key() {
-  local asked="${1:-}" file="$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" key=""
+  local asked="" new_install="" file="$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" key=""
+  case "${1:-}" in
+    asked) asked=true ;;
+    new-install) new_install=true ;;
+  esac
   if [[ -z "$asked" ]]; then
-    [[ -n "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 0
+    [[ -n "${PAYRAM_SETUP_KEY_HASH:-}" || -n "$new_install" ]] || return 0
     # A first start can still be setting up its database.
     if payram_container_running && ! payram_answers; then
       log "INFO" "Waiting for PayRam to answer (up to $SETUP_KEY_WAIT_MINUTES minutes)..."
@@ -3725,6 +3747,14 @@ report_setup_key() {
     if [[ -n "$asked" ]] && image_may_check_setup_key; then
       print_color "gray" "   Or first make a link that only you have (PayRam restarts): $(build_remote_command sudo --new-setup-key)"
     fi
+    return 0
+  fi
+
+  if [[ -n "$new_install" && -z "${PAYRAM_SETUP_KEY_HASH:-}" ]]; then
+    find_signup_address
+    echo
+    print_color "yellow" "⚠️  PayRam does not answer yet (docker logs payram). Once it does, anyone who opens the sign-up page can create the first account. Create yours as soon as it runs: $SIGNUP_ADDRESS/signup"
+    if [[ -n "$SIGNUP_ADDRESS_NOTE" ]]; then print_color "yellow" "   $SIGNUP_ADDRESS_NOTE"; fi
     return 0
   fi
 
@@ -3756,7 +3786,7 @@ report_setup_key() {
 
 # --show-setup-key: the sign-up link again.
 show_setup_key() {
-  get_payram_directories
+  set_payram_directories
   if ! load_configuration; then
     log "ERROR" "PayRam is not installed for this user on this server. Run this as the user who installed it."
     return 1
@@ -3769,7 +3799,7 @@ show_setup_key() {
 # PayRam reads the hash once, at its start.
 new_setup_key() {
   local setup_key
-  get_payram_directories
+  get_payram_directories || return 1
   if ! load_configuration; then
     log "ERROR" "PayRam is not installed for this user on this server. Run this as the user who installed it."
     return 1
@@ -3794,7 +3824,7 @@ new_setup_key() {
   check_database_with_new_image || return 1
 
   setup_key="$(new_random_setup_key)" || return 1
-  PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")"
+  PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")" || return 1
   save_configuration || return 1
   save_setup_key "$setup_key" || return 1
   reconfigure_container || return 1
@@ -6597,7 +6627,7 @@ main() {
     fi
 
     # Last, so it is what the person sees.
-    report_setup_key || true
+    report_setup_key new-install || true
     [[ "$updater_installed" == true ]] || exit 1
   else
     log "ERROR" "PayRam setup failed"
