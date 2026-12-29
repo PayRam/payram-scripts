@@ -3705,14 +3705,19 @@ print_signup_link() {
   echo
 }
 
-# The end of an install or update, and --show-setup-key ("asked"): the sign-up
-# link while the first account does not exist, and no saved key once it does.
-# An install without a setup key hears nothing, unless asked. The key itself is
-# shown only in a terminal or when asked. Never fails an install or update.
+# The end of an update, of a new install ("new-install"), and --show-setup-key
+# ("asked"): the sign-up link while the first account does not exist, and no
+# saved key once it does. After an update, an install without a setup key hears
+# nothing; a new install that anyone could claim always says so. The key itself
+# is shown only in a terminal or when asked. Never fails an install or update.
 report_setup_key() {
-  local asked="${1:-}" file="$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" key=""
+  local asked="" new_install="" file="$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" key=""
+  case "${1:-}" in
+    asked) asked=true ;;
+    new-install) new_install=true ;;
+  esac
   if [[ -z "$asked" ]]; then
-    [[ -n "${PAYRAM_SETUP_KEY_HASH:-}" ]] || return 0
+    [[ -n "${PAYRAM_SETUP_KEY_HASH:-}" || -n "$new_install" ]] || return 0
     # A first start can still be setting up its database.
     if payram_container_running && ! payram_answers; then
       log "INFO" "Waiting for PayRam to answer (up to $SETUP_KEY_WAIT_MINUTES minutes)..."
@@ -3739,6 +3744,14 @@ report_setup_key() {
     if [[ -n "$asked" ]] && image_may_check_setup_key; then
       print_color "gray" "   Or first make a link that only you have (PayRam restarts): $(build_remote_command sudo --new-setup-key)"
     fi
+    return 0
+  fi
+
+  if [[ -n "$new_install" && -z "${PAYRAM_SETUP_KEY_HASH:-}" ]]; then
+    find_signup_address
+    echo
+    print_color "yellow" "⚠️  PayRam does not answer yet (docker logs payram). Once it does, anyone who opens the sign-up page can create the first account. Create yours as soon as it runs: $SIGNUP_ADDRESS/signup"
+    if [[ -n "$SIGNUP_ADDRESS_NOTE" ]]; then print_color "yellow" "   $SIGNUP_ADDRESS_NOTE"; fi
     return 0
   fi
 
@@ -6611,7 +6624,7 @@ main() {
     fi
 
     # Last, so it is what the person sees.
-    report_setup_key || true
+    report_setup_key new-install || true
     [[ "$updater_installed" == true ]] || exit 1
   else
     log "ERROR" "PayRam setup failed"

@@ -2822,7 +2822,8 @@ test_new_install_keeps_the_key_out_of_captured_output() {
   expect_output "In place of YOUR-SERVER-IP"
 }
 
-# An image older than 3.14.0 does not know the key: nothing is different.
+# An image older than 3.14.0 does not know the key, so anyone who opens the
+# sign-up page can create the first account: the run ends by saying so.
 test_older_image_gets_no_setup_key() {
   new_case setup-key-old-image
   run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
@@ -2830,8 +2831,28 @@ test_older_image_gets_no_setup_key() {
   expect_container payramapp/payram:3.13.0 running
   expect_no_container_env PAYRAM_SETUP_KEY_HASH
   expect_no_setup_key_file
-  expect_no_output "sign-up"
   expect_no_output "#setup="
+  if tail -3 "$CASE_DIR/out" | grep -q -F -- "anyone who opens the sign-up page can. Create yours now: http://203.0.113.7/signup"; then pass; else fail "the run does not end by saying that sign-up is open"; fi
+
+  # Also when nobody watches, and when PayRam does not answer in time.
+  new_case setup-key-old-image-captured
+  run_install "" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_output "anyone who opens the sign-up page can"
+  new_case setup-key-old-image-starting
+  FAKE_UNHEALTHY=payramapp/payram:3.13.0 run_install "$HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_output "PayRam does not answer yet"
+  expect_output "anyone who opens the sign-up page can"
+  expect_output "http://203.0.113.7/signup"
+  expect_no_output "--show-setup-key"
+
+  # The database already has its first account: nothing to claim, nothing to say.
+  new_case setup-key-old-image-owned
+  touch "$STATE/owner"
+  run_install "$ON_A_TERMINAL $HAS_PUBLIC_IP" "--mainnet --unattended --tag=3.13.0"
+  expect_rc 0
+  expect_no_output "sign-up"
 }
 
 # A version that cannot be told is asked: when it has no lock, no link with a
