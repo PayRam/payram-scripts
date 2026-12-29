@@ -3642,9 +3642,10 @@ read_setup_key() {
 }
 
 # Echo the command that starts a PayRam that does not run. Without a container
-# (a run was cut off while it replaced it), only --update makes one.
+# (a run was cut off while it replaced it), only --update makes one: of the same
+# version, because without a container a newer one would come without a backup.
 start_payram_command() {
-  if payram_container_exists; then printf 'docker start payram'; else build_remote_command sudo --update; fi
+  if payram_container_exists; then printf 'sudo docker start payram'; else build_remote_command sudo "--update --tag=$IMAGE_TAG"; fi
 }
 
 # Ask PayRam, from inside the container (see payram_answers), about its first
@@ -3780,7 +3781,7 @@ report_setup_key() {
 
   # No link while PayRam is stopped: how it is started decides which key it gets.
   if ! payram_container_running; then
-    log "WARN" "PayRam is not running, so there is no sign-up link yet. Start it with: $(start_payram_command) - then get the link with: $(build_remote_command sudo --show-setup-key)"
+    log "WARN" "PayRam is not running, so there is no sign-up link yet. Start it with: $(start_payram_command) - then get the link with: $(build_remote_command sudo --show-setup-key) - If it stops again, see why with: sudo docker logs payram"
     [[ -z "$asked" ]]; return
   fi
 
@@ -3852,8 +3853,8 @@ new_setup_key() {
   setup_key="$(new_random_setup_key)" || return 1
   PAYRAM_SETUP_KEY_HASH="$(setup_key_hash "$setup_key")" || return 1
   # This order must stay: a run can be cut off after any line. The old key is kept
-  # until PayRam runs with the new one, and config.env never has a hash whose key is
-  # not saved. The first line keeps a new key that PayRam already runs with.
+  # until PayRam runs with the new one, and config.env gets a hash only after its key
+  # is saved. The first line keeps a new key that PayRam already runs with.
   read_setup_key >/dev/null || true
   save_setup_key "$setup_key" "$NEXT_SETUP_KEY_FILE_NAME" || return 1
   save_configuration || return 1
@@ -6358,12 +6359,20 @@ check_existing_installation() {
   
   if [[ "$container_running" == true ]]; then
     # Before --reset and --update: an install that was cut off never showed its link.
-    # An existing first account, or no answer, says nothing. In a subshell, because
-    # config.env (for SSL_CERT_PATH) must not change this run's settings.
-    local first_account
+    # An existing first account says nothing; no answer, only while a setup key is
+    # saved. In a subshell, because config.env (for SSL_CERT_PATH) must not change
+    # this run's settings.
+    local first_account link_words=""
     first_account="$(source "$PAYRAM_INFO_DIR/config.env" 2>/dev/null || true; check_first_account; printf '%s' "$FIRST_ACCOUNT")" || first_account=unknown
     if [[ "$first_account" == locked || "$first_account" == open ]]; then
-      print_color "green" "🔑 PayRam is installed, but nobody has an account yet. To get your sign-up link, run:"
+      link_words="PayRam is installed, but nobody has an account yet. To get your sign-up link, run:"
+      # Another user's home has no config.env, and --show-setup-key works only from that one.
+      [[ -f "$PAYRAM_INFO_DIR/config.env" ]] || link_words="PayRam is installed, but nobody has an account yet. To get your sign-up link, run this as the user who installed PayRam:"
+    elif [[ "$first_account" == unknown && -e "$PAYRAM_INFO_DIR/$SETUP_KEY_FILE_NAME" ]]; then
+      link_words="PayRam is still starting. If you have no account yet, get your sign-up link in a few minutes with:"
+    fi
+    if [[ -n "$link_words" ]]; then
+      print_color "green" "🔑 $link_words"
       print_color "gray" "     $(build_remote_command sudo --show-setup-key)"
       echo
     fi

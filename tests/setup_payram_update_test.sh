@@ -3131,8 +3131,8 @@ test_new_setup_key_cut_off() {
   done <<'ROWS'
 save_setup_key|old
 save_configuration|old
-stop_payram|docker start payram
-docker-rm|--update
+stop_payram|sudo docker start payram
+docker-rm|--update --tag=3.14.0
 run_payram_container|new
 reconfigure_container|new
 ROWS
@@ -3178,7 +3178,7 @@ test_new_setup_key_when_docker_cannot_stop_payram() {
 }
 
 # The installer on a server where PayRam runs: without an account it names the
-# sign-up link first; with one, or without an answer, it says what it always did.
+# sign-up link first; without an answer, only while a setup key is saved; with one never.
 test_install_again_names_the_sign_up_link() {
   local again='check_existing_installation' said="nobody has an account yet" line_link line_reset
   new_locked_case install-again-no-account
@@ -3201,14 +3201,20 @@ test_install_again_names_the_sign_up_link() {
   FAKE_UNHEALTHY="$SECURITY_IMAGE" run_setup "$again" ""
   expect_rc 0
   expect_no_output "$said"
-  expect_no_output "--show-setup-key"
+  expect_output "still starting"
+  expect_output "--show-setup-key"
   expect_output "currently RUNNING"
+  rm "$(setup_key_file)"
+  FAKE_UNHEALTHY="$SECURITY_IMAGE" run_setup "$again" ""
+  expect_rc 0
+  expect_no_output "--show-setup-key"
 
   # PayRam runs, but not for this user: no config.env here.
   new_locked_case install-again-no-config
   rm "$HOME_DIR/.payraminfo/config.env"
   run_setup "$again" ""
   expect_rc 0
+  expect_output "as the user who installed PayRam"
   expect_output "currently RUNNING"
 }
 
