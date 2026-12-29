@@ -327,6 +327,22 @@ PAYRAM_SETUP_KEY="https://pay.example.com/signup#setup=$SETUP_KEY" run_setup_cmd
 [[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
 grep -qxF "header = \"PayRam-Setup-Key: $SETUP_KEY\"" "$CASE_DIR/stdin" && pass || fail "the key was not taken from the link"
 
+# --- The password is never on a command line, and reaches PayRam as typed ---
+new_case password_not_in_process_list
+fresh_server
+reply signin 200 '{"accessToken":"acc-1","refreshToken":"ref-1"}'
+run_setup_cmd
+grep -qF 'Correct-horse-1' "$CASE_DIR/args" && fail "sign-up: the password is on a command line" || pass
+grep -qF 'owner@example.com' "$CASE_DIR/args" && fail "sign-up: the email is on a command line" || pass
+grep -qxF 'data = "{\"email\":\"owner@example.com\",\"password\":\"Correct-horse-1\"}"' "$CASE_DIR/stdin" && pass || fail "sign-up body: $(cat "$CASE_DIR/stdin")"
+rm -f "$CASE_DIR/stdin" "$CASE_DIR/args"
+run_signin
+[[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
+grep -qF 'correct horse' "$CASE_DIR/args" && fail "sign-in: the password is on a command line" || pass
+grep -qxF 'data = "{\"email\":\"merchant@example.com\",\"password\":\"correct horse\"}"' "$CASE_DIR/stdin" && pass || fail "sign-in body: $(cat "$CASE_DIR/stdin")"
+# curl reads \\ and \" in its config as one character each; nothing else changes.
+[[ "$("$BASH_BIN" -c 'source "$1"; curl_config data "$2"' _ "$LIB" 'a\b"c $d `e` %s é')" == 'data = "a\\b\"c $d `e` %s é"' ]] && pass || fail "a special character is not kept"
+
 # run_main "CODE" ARGS: main itself, with HOME=$CASE_DIR/home, after CODE.
 run_main() {
   RC=0

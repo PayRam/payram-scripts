@@ -393,14 +393,19 @@ parse_auth_tokens() {
 	MEMBER_EMAIL=$(echo "$body" | grep -o '"email":"[^"]*"' | tail -1 | cut -d'"' -f4 || true)
 }
 
+# Print one line for `curl -K -`. What curl reads on its standard input is not
+# in the process list, where every user of the server can see its arguments.
+curl_config() { printf '%s = "%s"\n' "$1" "$(printf '%s' "$2" | sed 's/[\\"]/\\&/g')"; }
+
 # Sign in with email and password and save the tokens. A member with
 # two-factor sign-in on is asked once for the code from their authenticator
 # app (or a recovery code); without a terminal to ask on, it stops with a
 # clear message rather than saving empty tokens.
 signin_with_password() {
 	local email="$1" password="$2" res
-	res=$(curl -s -w "\n%{http_code}" -X POST "${PAYRAM_API_URL}/api/v1/signin" \
-		-H "Content-Type: application/json" -d "{\"email\":\"$email\",\"password\":\"$password\"}")
+	res=$(curl_config data "{\"email\":\"$email\",\"password\":\"$password\"}" |
+		curl -s -w "\n%{http_code}" -K - -X POST "${PAYRAM_API_URL}/api/v1/signin" \
+			-H "Content-Type: application/json")
 	parse_response "$res"
 	if [[ "$HTTP_CODE" != "200" ]]; then
 		echo "Sign-in failed (HTTP $HTTP_CODE): $HTTP_BODY"
@@ -1347,15 +1352,18 @@ load_setup_key() {
 	fi
 }
 
-# Create the first (root) account and save its session. The setup key goes to
-# curl on its standard input, so it is not in the process list. Once the account
+# Create the first (root) account and save its session. The setup key and the
+# password go to curl on its standard input (see curl_config). Once the account
 # exists the saved key is deleted, and this script makes its own agent key.
 signup_root() {
 	local email="$1" password="$2" res
 	load_setup_key || return 1
-	res=$({ [[ -z "$SETUP_KEY" ]] || printf 'header = "PayRam-Setup-Key: %s"\n' "$SETUP_KEY"; } |
+	res=$({
+		[[ -z "$SETUP_KEY" ]] || curl_config header "PayRam-Setup-Key: $SETUP_KEY"
+		curl_config data "{\"email\":\"$email\",\"password\":\"$password\"}"
+	} |
 		curl -s -w "\n%{http_code}" -K - -X POST "${PAYRAM_API_URL}/api/v1/signup" \
-			-H "Content-Type: application/json" -d "{\"email\":\"$email\",\"password\":\"$password\"}") || true
+			-H "Content-Type: application/json") || true
 	parse_response "$res"
 	if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
 		if echo "$HTTP_BODY" | grep -q "SETUP_KEY_REQUIRED"; then
