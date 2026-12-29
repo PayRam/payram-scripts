@@ -327,5 +327,54 @@ PAYRAM_SETUP_KEY="https://pay.example.com/signup#setup=$SETUP_KEY" run_setup_cmd
 [[ "$RC" -eq 0 ]] && pass || fail "exit $RC, want 0: $(cat "$CASE_DIR/out")"
 grep -qxF "header = \"PayRam-Setup-Key: $SETUP_KEY\"" "$CASE_DIR/stdin" && pass || fail "the key was not taken from the link"
 
+# run_main "CODE" ARGS: main itself, with HOME=$CASE_DIR/home, after CODE.
+run_main() {
+  RC=0
+  mkdir -p "$CASE_DIR/home"
+  PATH="$FAKE_BIN:$PATH" CASE_DIR="$CASE_DIR" HOME="$CASE_DIR/home" "$BASH_BIN" -c '
+    source "$1"
+    ensure_assets() { :; }
+    ORIG_DIR="$CASE_DIR"
+    PAYRAM_EMAIL="owner@example.com"
+    PAYRAM_PASSWORD="Correct-horse-1"
+    troubleshoot() { echo "troubleshoot $*"; }
+    ensure_setup_mode() { return 0; }
+    eval "$2"
+    main $3
+  ' run_main "$LIB" "$1" "$2" > "$CASE_DIR/out" 2>&1 < /dev/null || RC=$?
+}
+# installed_in DIR: what setup_payram.sh leaves there for a new install.
+installed_in() {
+  mkdir -p "$1/.payraminfo"
+  printf 'RETAINED_PORTS="8090:80"\nPAYRAM_HOME="%s"\nNETWORK_TYPE="testnet"\n' "$1" > "$1/.payraminfo/config.env"
+  printf '%s\n' "$SETUP_KEY" > "$1/.payraminfo/setup-key"
+}
+
+# --- The saved setup key goes only to the PayRam on this server ---
+n=0
+while IFS='|' read -r url goes; do
+  n=$((n + 1))
+  new_case "saved_key_$n"
+  fresh_server
+  installed_in "$CASE_DIR/home"
+  PAYRAM_API_URL="$url" run_main "" setup
+  [[ "$RC" -eq 0 ]] && pass || fail "$url: exit $RC: $(tail -3 "$CASE_DIR/out")"
+  if grep -qF "$SETUP_KEY" "$CASE_DIR/stdin" "$CASE_DIR/args"; then sent=yes; else sent=no; fi
+  [[ "$sent" == "$goes" ]] && pass || fail "$url: saved key sent: $sent, want $goes"
+  # Another PayRam's first account does not use up the key of this one.
+  if [[ -e "$CASE_DIR/home/.payraminfo/setup-key" ]]; then kept=yes; else kept=no; fi
+  [[ "$kept" != "$goes" ]] && pass || fail "$url: saved key kept: $kept"
+done <<'ROWS'
+|yes
+http://localhost|yes
+http://localhost:8080|yes
+https://127.0.0.1:8443/|yes
+https://pay.example.com|no
+http://10.0.0.5:8080|no
+http://localhost.example.com|no
+http://127.0.0.1.example.com|no
+http://localhost:80@pay.example.com|no
+ROWS
+
 echo "signin tests: $PASSED passed, $FAILED failed"
 [[ "$FAILED" -eq 0 ]]

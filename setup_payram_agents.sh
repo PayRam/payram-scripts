@@ -257,7 +257,8 @@ load_install_config() {
 		[[ -n "$published" ]] && DERIVED_API_URL=$(localhost_url http "$published" 80)
 	fi
 	# Last resort: the installer's default mapping is 80:80.
-	[[ -z "$DERIVED_API_URL" ]] && DERIVED_API_URL="http://localhost"
+	# (An if, not &&: as the last line, a false test would end the script.)
+	if [[ -z "$DERIVED_API_URL" ]]; then DERIVED_API_URL="http://localhost"; fi
 }
 
 load_tokens() {
@@ -2883,7 +2884,7 @@ main() {
 	API_KEY_FILE="${PAYRAM_INFO_DIR}/merchant-api-key.env"
 	AGENT_KEY_FILE="${PAYRAM_INFO_DIR}/agent-key.env"
 	# The key saved here belongs to the PayRam on this server and goes to no other.
-	if [[ "$PAYRAM_API_URL" =~ ^https?://(localhost|127\.0\.0\.1)([:/]|$) ]]; then
+	if [[ "$PAYRAM_API_URL" =~ ^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?(/|$) ]]; then
 		SETUP_KEY_FILE="${PAYRAM_INFO_DIR}/setup-key"
 	fi
 	CREDENTIALS_FILE="${PAYRAM_INFO_DIR}/root-credentials.env"
