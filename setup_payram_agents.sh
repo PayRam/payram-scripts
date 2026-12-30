@@ -59,6 +59,8 @@ Env vars:
 	PAYRAM_OPERATOR_FEE_BPS (default 100 = 1%, max 1500)
 	PAYRAM_API_URL (default: derived from installed config.env / running container)
 	PAYRAM_EMAIL, PAYRAM_PASSWORD, PAYRAM_PROJECT_NAME
+	PAYRAM_SETUP_KEY (for the first account; default: the key setup_payram.sh saved
+	  in ~/.payraminfo/setup-key)
 	PAYRAM_PAYMENT_EMAIL, PAYRAM_PAYMENT_AMOUNT, PAYRAM_CUSTOMER_ID
 	PAYRAM_FRONTEND_URL
 	PAYRAM_ETH_RPC_URL, PAYRAM_FUND_COLLECTOR, PAYRAM_SCW_NAME, PAYRAM_BLOCKCHAIN_CODE, PAYRAM_MNEMONIC
@@ -192,14 +194,25 @@ INSTALL_NETWORK=""
 DERIVED_API_URL=""
 SCW_STATE_FILE=""
 API_KEY_FILE=""
+AGENT_KEY_FILE=""
+SETUP_KEY=""
+SETUP_KEY_FILE=""
+
+# Echo the home of the person who started this as root with sudo, nothing
+# otherwise. setup_payram.sh keeps an install there; HOME is then often /root.
+sudo_user_home() {
+	if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" ]]; then eval echo "~$SUDO_USER"; fi
+}
 
 # setup_payram.sh is the source of truth for an installation. It persists every
 # install-time decision (ports, dirs, network, SSL) in config.env - so we READ
 # those facts instead of assuming them. The installer publishes the API on port
 # 80 by default (RETAINED_PORTS="80:80"), NOT 8080.
 load_install_config() {
-	local candidate
+	local candidate sudo_home
+	sudo_home="$(sudo_user_home)"
 	for candidate in \
+		"${sudo_home:-$HOME}/.payraminfo/config.env" \
 		"${HOME}/.payraminfo/config.env" \
 		"/root/.payraminfo/config.env" \
 		"${ORIG_DIR}/.payraminfo/config.env"; do
@@ -252,7 +265,42 @@ load_install_config() {
 		[[ -n "$published" ]] && DERIVED_API_URL=$(localhost_url http "$published" 80)
 	fi
 	# Last resort: the installer's default mapping is 80:80.
-	[[ -z "$DERIVED_API_URL" ]] && DERIVED_API_URL="http://localhost"
+	# (An if, not &&: as the last line, a false test would end the script.)
+	if [[ -z "$DERIVED_API_URL" ]]; then DERIVED_API_URL="http://localhost"; fi
+}
+
+# Set every path this script keeps its state in, from what load_install_config
+# found: at the start, and again once an install has made config.env. What the
+# caller set (the *_OVERRIDE values, see main) stays.
+set_state_paths() {
+	# Anchor to the same home the installer uses (it hard-assigns
+	# $HOME/.payram* regardless of env), so tokens/wallet/reset all act on the
+	# REAL install. PAYRAM_WORK_DIR is an explicit override; the old cwd default
+	# is kept only when a legacy cwd install actually exists.
+	local state_home="${INSTALL_HOME:-$HOME}"
+	if [[ -z "$INSTALL_CONFIG_FILE" && -d "${ORIG_DIR}/.payraminfo" ]]; then
+		state_home="$ORIG_DIR"
+	fi
+	# Earlier runs with sudo kept the session and the wallet in root's home. They
+	# stay in use, unless the install has its own or still waits for its first account.
+	if [[ -n "$(sudo_user_home)" && -f "$HOME/.payraminfo/headless-tokens.env" && ! -f "$state_home/.payraminfo/headless-tokens.env" && ! -f "$state_home/.payraminfo/setup-key" ]]; then
+		state_home="$HOME"
+	fi
+	WORK_DIR="${PAYRAM_WORK_DIR:-$state_home}"
+	export PAYRAM_INFO_DIR="${PAYRAM_INFO_DIR_OVERRIDE:-${WORK_DIR}/.payraminfo}"
+	export PAYRAM_CORE_DIR="${PAYRAM_CORE_DIR_OVERRIDE:-${WORK_DIR}/.payram-core}"
+	export LOG_FILE="${LOG_FILE_OVERRIDE:-${WORK_DIR}/.payram-setup.log}"
+	export PAYRAM_API_URL="${PAYRAM_API_URL_OVERRIDE:-$DERIVED_API_URL}"
+	TOKEN_FILE="${PAYRAM_INFO_DIR}/headless-tokens.env"
+	SCW_STATE_FILE="${PAYRAM_INFO_DIR}/scw-state.env"
+	API_KEY_FILE="${PAYRAM_INFO_DIR}/merchant-api-key.env"
+	AGENT_KEY_FILE="${PAYRAM_INFO_DIR}/agent-key.env"
+	CREDENTIALS_FILE="${PAYRAM_INFO_DIR}/root-credentials.env"
+	# The key saved here belongs to the PayRam on this server and goes to no other.
+	SETUP_KEY_FILE=""
+	if [[ "$PAYRAM_API_URL" =~ ^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?(/|$) ]]; then
+		SETUP_KEY_FILE="${PAYRAM_INFO_DIR}/setup-key"
+	fi
 }
 
 load_tokens() {
@@ -345,14 +393,19 @@ parse_auth_tokens() {
 	MEMBER_EMAIL=$(echo "$body" | grep -o '"email":"[^"]*"' | tail -1 | cut -d'"' -f4 || true)
 }
 
+# Print one line for `curl -K -`. What curl reads on its standard input is not
+# in the process list, where every user of the server can see its arguments.
+curl_config() { printf '%s = "%s"\n' "$1" "$(printf '%s' "$2" | sed 's/[\\"]/\\&/g')"; }
+
 # Sign in with email and password and save the tokens. A member with
 # two-factor sign-in on is asked once for the code from their authenticator
 # app (or a recovery code); without a terminal to ask on, it stops with a
 # clear message rather than saving empty tokens.
 signin_with_password() {
 	local email="$1" password="$2" res
-	res=$(curl -s -w "\n%{http_code}" -X POST "${PAYRAM_API_URL}/api/v1/signin" \
-		-H "Content-Type: application/json" -d "{\"email\":\"$email\",\"password\":\"$password\"}")
+	res=$(curl_config data "{\"email\":\"$email\",\"password\":\"$password\"}" |
+		curl -s -w "\n%{http_code}" -K - -X POST "${PAYRAM_API_URL}/api/v1/signin" \
+			-H "Content-Type: application/json")
 	parse_response "$res"
 	if [[ "$HTTP_CODE" != "200" ]]; then
 		echo "Sign-in failed (HTTP $HTTP_CODE): $HTTP_BODY"
@@ -1283,6 +1336,84 @@ load_or_create_root_credentials() {
 	echo "  saved to: ${CREDENTIALS_FILE:-<not persisted>} (password inside, mode 600)"
 }
 
+# The setup key: while nobody has signed up, a new PayRam (3.14 or later) lets
+# only its holder create the first account. It is PAYRAM_SETUP_KEY (the key, or
+# the whole sign-up link), or the file setup_payram.sh keeps next to config.env.
+# Sets SETUP_KEY, empty when there is none. Fails on a value that is no key.
+load_setup_key() {
+	SETUP_KEY="${PAYRAM_SETUP_KEY:-}"
+	if [[ -z "$SETUP_KEY" && -r "$SETUP_KEY_FILE" ]]; then
+		SETUP_KEY="$(tr -d ' \r\n' < "$SETUP_KEY_FILE")"
+	fi
+	SETUP_KEY="${SETUP_KEY##*#setup=}"
+	if [[ -n "$SETUP_KEY" && ! "$SETUP_KEY" =~ ^[A-Za-z0-9_-]+$ ]]; then
+		echo "The setup key is not valid. It starts with pr_setup_ and is the part after #setup= in the sign-up link."
+		return 1
+	fi
+}
+
+# Create the first (root) account and save its session. The setup key and the
+# password go to curl on its standard input (see curl_config). Once the account
+# exists the saved key is deleted, and this script makes its own agent key.
+signup_root() {
+	local email="$1" password="$2" res
+	load_setup_key || return 1
+	res=$({
+		[[ -z "$SETUP_KEY" ]] || curl_config header "PayRam-Setup-Key: $SETUP_KEY"
+		curl_config data "{\"email\":\"$email\",\"password\":\"$password\"}"
+	} |
+		curl -s -w "\n%{http_code}" -K - -X POST "${PAYRAM_API_URL}/api/v1/signup" \
+			-H "Content-Type: application/json") || true
+	parse_response "$res"
+	if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
+		if echo "$HTTP_BODY" | grep -q "SETUP_KEY_REQUIRED"; then
+			if [[ -n "$SETUP_KEY" ]]; then
+				echo "PayRam did not accept the setup key. A newer one may have been made since."
+			else
+				echo "The first account on this PayRam needs its setup key, and it was not found here."
+			fi
+			echo "Show the sign-up link on the PayRam server:"
+			echo "  sudo bash -c 'bash <(curl -fsSL https://payram.com/setup_payram.sh) --show-setup-key'"
+			echo "Then open the link, or run this again with PAYRAM_SETUP_KEY set to the part after #setup=."
+			return 1
+		fi
+		echo "Signup failed (HTTP $HTTP_CODE): $HTTP_BODY"
+		if echo "$HTTP_BODY" | grep -q "INVALID_JSON_DATA"; then
+			echo "INVALID_JSON_DATA on signup usually means a field failed validation:"
+			echo "  password rule (8+ chars, lower+upper+digit+special) or email format."
+		fi
+		troubleshoot auth-failed
+		return 1
+	fi
+	parse_auth_tokens "$HTTP_BODY"
+	save_tokens
+	rm -f "$SETUP_KEY_FILE" "${SETUP_KEY_FILE:+$SETUP_KEY_FILE.next}" 2>/dev/null || true
+	create_installer_agent_key
+}
+
+# After the first sign-up, make this script's own agent key with root's session
+# and keep it in AGENT_KEY_FILE (mode 600). PayRam before 3.14 has no agent keys
+# (404): the session is used as before. Never fails the setup.
+create_installer_agent_key() {
+	local res key=""
+	res=$(api POST "/api/v1/member/agent-keys" '{"name":"Installer agent","access":"setup","expiresInDays":30}' true) || true
+	parse_response "$res"
+	[[ "$HTTP_CODE" == "404" ]] && return 0
+	if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "201" ]]; then
+		key=$(echo "$HTTP_BODY" | grep -o '"key":"pr_agent_[^"]*"' | head -1 | cut -d'"' -f4 || true)
+	fi
+	if [[ -z "$key" ]]; then
+		echo "No agent key was made (HTTP $HTTP_CODE). Setup goes on without it; you can make one in the dashboard, under AI agents."
+		return 0
+	fi
+	mkdir -p "$(dirname "$AGENT_KEY_FILE")"
+	rm -f "$AGENT_KEY_FILE"
+	(umask 077 && printf 'PAYRAM_BASE_URL="%s"\nPAYRAM_AGENT_KEY="%s"\n' "$PAYRAM_API_URL" "$key" > "$AGENT_KEY_FILE")
+	echo "Agent key saved to: $AGENT_KEY_FILE (mode 600)"
+	echo "  It can set up this PayRam for 30 days. It stops when the first account's"
+	echo "  password changes; make a new one in the dashboard, under AI agents."
+}
+
 cmd_setup() {
 	local res body code
 	res=$(curl -s -w "\n%{http_code}" "${PAYRAM_API_URL}/api/v1/member/root/exist")
@@ -1295,6 +1426,7 @@ cmd_setup() {
 	fi
 	if echo "$body" | grep -q '"exist":true'; then
 		echo "Root user already exists. Use 'signin' then 'create-payment-link'."
+		rm -f "$SETUP_KEY_FILE" "${SETUP_KEY_FILE:+$SETUP_KEY_FILE.next}" 2>/dev/null || true   # only good for the first account
 		return 0
 	fi
 	load_or_create_root_credentials
@@ -1309,21 +1441,7 @@ cmd_setup() {
 		echo "  (or unset it to auto-generate one)."
 		return 1
 	fi
-	res=$(curl -s -w "\n%{http_code}" -X POST "${PAYRAM_API_URL}/api/v1/signup" \
-		-H "Content-Type: application/json" -d "{\"email\":\"$email\",\"password\":\"$password\"}")
-	body=$(echo "$res" | sed '$d')
-	code=$(echo "$res" | tail -1)
-	if [[ "$code" != "200" && "$code" != "201" ]]; then
-		echo "Signup failed (HTTP $code): $body"
-		if echo "$body" | grep -q "INVALID_JSON_DATA"; then
-			echo "INVALID_JSON_DATA on signup usually means a field failed validation:"
-			echo "  password rule (8+ chars, lower+upper+digit+special) or email format."
-		fi
-		troubleshoot auth-failed
-		return 1
-	fi
-	parse_auth_tokens "$body"
-	save_tokens
+	signup_root "$email" "$password" || return 1
 	echo "Signed in as $email"
 
 	# Pick the role BEFORE creating a project - the first project locks the
@@ -2308,19 +2426,7 @@ cmd_run() {
 				echo "change it anytime in the dashboard."
 			fi
 		done
-		res=$(curl -s -w "\n%{http_code}" -X POST "${PAYRAM_API_URL}/api/v1/signup" \
-			-H "Content-Type: application/json" -d "{\"email\":\"$email\",\"password\":\"$password\"}")
-		parse_response "$res"
-		if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
-			echo "Signup failed (HTTP $HTTP_CODE): $HTTP_BODY"
-			if echo "$HTTP_BODY" | grep -q "INVALID_JSON_DATA"; then
-				echo "INVALID_JSON_DATA on signup usually means a field failed validation:"
-				echo "  password rule (8+ chars, lower+upper+digit+special) or email format."
-			fi
-			return 1
-		fi
-		parse_auth_tokens "$HTTP_BODY"
-		save_tokens
+		signup_root "$email" "$password" || return 1
 		# Persist the credentials (600) so later runs can sign in without
 		# re-asking - same file the headless flow uses.
 		if [[ -n "${CREDENTIALS_FILE:-}" ]]; then
@@ -2619,7 +2725,7 @@ flow_main() {
 		# The install may have just created config.env - re-derive the real
 		# port/dirs from it rather than keeping pre-install guesses.
 		load_install_config
-		export PAYRAM_API_URL="${PAYRAM_API_URL_OVERRIDE:-$DERIVED_API_URL}"
+		set_state_paths
 		echo ""
 		log "Gateway installed. That was the hard part - the rest is automatic."
 	else
@@ -2792,41 +2898,25 @@ main() {
 	SCRIPT_DIR="$ASSET_DIR"
 	cd "$SCRIPT_DIR"
 
-	# Remember whether the caller pinned the API URL explicitly - a fresh
-	# install re-derives the URL from the new config.env unless they did.
+	# Remember what the caller pinned explicitly - a fresh install re-derives
+	# the URL and the paths from the new config.env unless they did.
 	PAYRAM_API_URL_OVERRIDE="${PAYRAM_API_URL:-}"
+	PAYRAM_INFO_DIR_OVERRIDE="${PAYRAM_INFO_DIR:-}"
+	PAYRAM_CORE_DIR_OVERRIDE="${PAYRAM_CORE_DIR:-}"
+	LOG_FILE_OVERRIDE="${LOG_FILE:-}"
 
 	# Read the installed truth (port/dirs/network) from setup_payram.sh's
 	# config.env before choosing any defaults - never assume them.
 	load_install_config
+	set_state_paths
 
-	# State dirs: anchor to the same home the installer uses (it hard-assigns
-	# $HOME/.payram* regardless of env), so tokens/wallet/reset all act on the
-	# REAL install. PAYRAM_WORK_DIR is an explicit override; the old cwd default
-	# is kept only when a legacy cwd install actually exists.
-	local state_home="${INSTALL_HOME:-$HOME}"
-	if [[ -z "$INSTALL_CONFIG_FILE" && -d "${ORIG_DIR}/.payraminfo" ]]; then
-		state_home="$ORIG_DIR"
-	fi
-	WORK_DIR="${PAYRAM_WORK_DIR:-$state_home}"
 	export PAYRAM_LOCAL_SETUP=1
-	export PAYRAM_INFO_DIR="${PAYRAM_INFO_DIR:-${WORK_DIR}/.payraminfo}"
-	export PAYRAM_CORE_DIR="${PAYRAM_CORE_DIR:-${WORK_DIR}/.payram-core}"
-	export LOG_FILE="${LOG_FILE:-${WORK_DIR}/.payram-setup.log}"
-	export PAYRAM_API_URL="${PAYRAM_API_URL:-$DERIVED_API_URL}"
 	export PAYRAM_NODE_MODE="${PAYRAM_NODE_MODE:-docker}"
 	export PAYRAM_NODE_DOCKER_IMAGE="${PAYRAM_NODE_DOCKER_IMAGE:-node:26.12.1-trixie-slim}"
 	if [[ -z "${PAYRAM_NETWORK:-}" && -n "$INSTALL_NETWORK" ]]; then
 		export PAYRAM_NETWORK="$INSTALL_NETWORK"
 	fi
 
-	PAYRAM_INFO_DIR="$PAYRAM_INFO_DIR"
-	PAYRAM_CORE_DIR="$PAYRAM_CORE_DIR"
-	PAYRAM_API_URL="$PAYRAM_API_URL"
-	TOKEN_FILE="${PAYRAM_INFO_DIR}/headless-tokens.env"
-	SCW_STATE_FILE="${PAYRAM_INFO_DIR}/scw-state.env"
-	API_KEY_FILE="${PAYRAM_INFO_DIR}/merchant-api-key.env"
-	CREDENTIALS_FILE="${PAYRAM_INFO_DIR}/root-credentials.env"
 	PAYRAM_NODE_MODE="$PAYRAM_NODE_MODE"
 	PAYRAM_NODE_DOCKER_IMAGE="$PAYRAM_NODE_DOCKER_IMAGE"
 
