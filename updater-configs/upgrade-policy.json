@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "sequence": 4,
-  "latest": "3.15.0",
+  "sequence": 5,
+  "latest": "3.15.1",
   "updater_api_init_version": "1.9.6",
   "updater_latest": "v0.5.1",
   "arch_support": {
@@ -14,6 +14,12 @@
     }
   ],
   "release_info": {
+    "3.15.1": {
+      "published_at": "2027-01-01T14:13:35Z",
+      "auto_update": "allowed",
+      "summary": "Bitcoin, and USDT on Tron above $100, can be paid through Smart Bridge again. A customer who sends a little less or more than asked is no longer refunded: what they send goes through, and the checkout says when a payment is too small for a network.",
+      "notes_url": "https://docs.payram.com/support/change-log"
+    },
     "3.15.0": {
       "published_at": "2026-12-30T13:56:39Z",
       "auto_update": "manual",
@@ -36,6 +42,7 @@
     }
   },
   "releases": [
+    "3.15.1",
     "3.15.0",
     "3.14.1",
     "3.14.0",
@@ -120,5 +127,5 @@
     "1.0.1",
     "1.0.0"
   ],
-  "dashboard_max": "3.15.0"
+  "dashboard_max": "3.15.1"
 }
